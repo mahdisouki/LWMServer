@@ -1,6 +1,8 @@
+const crypto = require('crypto');
 const FormData = require('form-data');
 const axios = require('axios');
 const sharp = require('sharp');
+const cloudinary = require('../helper/cloudinaryConfig');
 const LabelClass = require('../models/LabelClass');
 const LabelingJob = require('../models/LabelingJob');
 const LabeledImage = require('../models/LabeledImage');
@@ -8,6 +10,13 @@ const StandardItem = require('../models/StandardItem');
 const QuotationRequest = require('../models/QuotationRequest');
 const Task = require('../models/Task');
 const AdditionalItemRequest = require('../models/AdditionalItemRequest');
+const {
+  LOAD_SIZES,
+  LOAD_SIZE_YOLO_OFFSET,
+  LEGACY_FULL_LOAD_CLASS,
+  FULL_LOAD_CLASS,
+  canonicalLoadSize,
+} = require('../config/loadClasses');
 
 // Canonical order from item-detection/data_filtered.yaml (nc: 76). Do not reorder.
 const DEFAULT_YOLO_CLASSES = [
@@ -89,12 +98,48 @@ const DEFAULT_YOLO_CLASSES = [
   'single matress',
 ];
 
+// No matching standard item. Hidden from the picker and from predictions.
+// They stay in DEFAULT_YOLO_CLASSES so the current weights keep their indices.
+const HIDDEN_YOLO_CLASSES = new Set([
+  'BBQ',
+  'Bed with matress',
+  'Bin',
+  'Book',
+  'Bookshelf',
+  'Coffee machine',
+  'Cooker hood',
+  'Desk',
+  'Double cooker',
+  'Hob Cooker',
+  'Keyboard',
+  'Mouse',
+  'Oven',
+  'Paint cans',
+  'Plant',
+  'Pool',
+  'Pot',
+  'Printer',
+  'Radiator',
+  'Washing machine OR Tumble dryer',
+  'Waste bag',
+  'Wooden door',
+  'Wooden pallet',
+]);
+
+function isHiddenYoloClass(name) {
+  return HIDDEN_YOLO_CLASSES.has(String(name || '').trim());
+}
+
 const VIDEO_EXT_RE = /\.(mp4|webm|ogg|mov|avi|m4v)(\?|$)/i;
 const HTTP_IMAGE_QUERY = { $regex: /^https?:\/\// };
 // New classes appended after the frozen filtered model order on export.
 // category:'load' is back-office UI only — in YOLO they are normal class names.
-const LOAD_SIZES = ['1/4 Load', '1/2 Load', '3/4 Load', 'Full Load'];
 const REMOVED_HELPER_CLASSES = ['Sofa', 'Chair', 'Table'];
+
+function canonicalClassName(value) {
+  const text = String(value ?? '').trim();
+  return canonicalLoadSize(text);
+}
 
 function getYoloPredictUrl() {
   return process.env.YOLO_PREDICT_URL || 'http://127.0.0.1:8002/detect';
@@ -120,6 +165,9 @@ function collectTaskImageUrls(task, extraUrls = []) {
   const urls = [
     ...(Array.isArray(task.clientObjectPhotos) ? task.clientObjectPhotos : []),
     ...collectGroupPhotoUrls(task.additionalItems),
+    ...collectGroupPhotoUrls(task.initialConditionPhotos),
+    ...collectGroupPhotoUrls(task.intermediateConditionPhotos),
+    ...collectGroupPhotoUrls(task.finalConditionPhotos),
     ...extraUrls,
   ];
   return [...new Set(urls.filter(isLabelingImageUrl))];
@@ -194,9 +242,44 @@ async function migrateBoxesToYolo() {
   await migrateDocumentBoxes(LabeledImage);
 }
 
+async function renameLegacyFullLoadClass() {
+  await repointLabels(LEGACY_FULL_LOAD_CLASS, FULL_LOAD_CLASS);
+  await LabelingJob.updateMany(
+    { loadSize: LEGACY_FULL_LOAD_CLASS },
+    { $set: { loadSize: FULL_LOAD_CLASS } },
+  );
+  await LabelingJob.updateMany(
+    { 'loadLabels.loadSize': LEGACY_FULL_LOAD_CLASS },
+    { $set: { 'loadLabels.$[vote].loadSize': FULL_LOAD_CLASS } },
+    { arrayFilters: [{ 'vote.loadSize': LEGACY_FULL_LOAD_CLASS }] },
+  );
+  await LabeledImage.updateMany(
+    { loadSize: LEGACY_FULL_LOAD_CLASS },
+    { $set: { loadSize: FULL_LOAD_CLASS, exportedAt: null } },
+  );
+
+  const legacy = await LabelClass.findOne({ name: LEGACY_FULL_LOAD_CLASS });
+  if (!legacy) {
+    await LabelClass.updateOne(
+      { name: FULL_LOAD_CLASS },
+      { $set: { category: 'load', isYoloClass: true } },
+    );
+    return;
+  }
+
+  await LabelClass.deleteOne({ name: FULL_LOAD_CLASS });
+  legacy.name = FULL_LOAD_CLASS;
+  legacy.category = 'load';
+  legacy.isYoloClass = true;
+  legacy.yoloIndex = DEFAULT_YOLO_CLASSES.length + LOAD_SIZE_YOLO_OFFSET[FULL_LOAD_CLASS];
+  await legacy.save();
+}
+
 async function ensureDefaultClasses() {
   await ensureIndexes();
   await migrateBoxesToYolo();
+  // Rename before reserved indexes are cleared. "Full Load" is not in LOAD_SIZES.
+  await renameLegacyFullLoadClass();
   await LabelClass.deleteMany({ name: { $in: REMOVED_HELPER_CLASSES } });
 
   const reservedEnd = DEFAULT_YOLO_CLASSES.length + LOAD_SIZES.length;
@@ -216,11 +299,11 @@ async function ensureDefaultClasses() {
       category: 'item',
       yoloIndex,
     })),
-    ...LOAD_SIZES.map((name, offset) => ({
+    ...LOAD_SIZES.map((name) => ({
       name,
       isYoloClass: true,
       category: 'load',
-      yoloIndex: DEFAULT_YOLO_CLASSES.length + offset,
+      yoloIndex: DEFAULT_YOLO_CLASSES.length + LOAD_SIZE_YOLO_OFFSET[name],
     })),
   ];
   const ops = defaultClasses.map((item) => ({
@@ -322,9 +405,9 @@ const YAML_SPELLING_ALIASES = {
   vacuums: 'vaccum',
   'vaccum hoovers': 'vaccum',
   'vacuums hoovers': 'vaccum',
-  'washing machine removal': 'washing machine or tumble dryer',
-  'tumble dryer': 'washing machine or tumble dryer',
-  'washing machine': 'washing machine or tumble dryer',
+  // Van full-load option. Kept out of standard-item classes.
+  'full load': 'full load large load',
+  'large load full load': 'full load large load',
 };
 
 function catalogueMatchKey(value) {
@@ -335,7 +418,9 @@ function catalogueMatchKey(value) {
 function yamlNameForCatalogueItem(name) {
   const key = catalogueMatchKey(name);
   const pool = [...DEFAULT_YOLO_CLASSES, ...LOAD_SIZES];
-  return pool.find((yamlName) => catalogueMatchKey(yamlName) === key) || null;
+  return pool.find(
+    (yamlName) => !isHiddenYoloClass(yamlName) && catalogueMatchKey(yamlName) === key,
+  ) || null;
 }
 
 async function repointLabels(fromName, toName) {
@@ -400,14 +485,15 @@ function groupForServiceCategories(categoryNames = []) {
 }
 
 /**
- * Visible standard items that are not already a YAML class.
- * Spelling, punctuation, and combined YAML names are treated as that class.
+ * Visible standard items that are not already a visible YAML class.
+ * Spelling and punctuation variants of a visible class are treated as that class.
+ * Hidden trained classes do not cover a standard item.
  * `group` matches the labeling filters (furniture, kitchen, …) using the item's service category.
  * Names are not inserted into LabelClass until a labeler picks one.
  */
 async function listCatalogueNamesMissingFromYaml(_classes = []) {
   const known = new Set([
-    ...DEFAULT_YOLO_CLASSES.map(catalogueMatchKey),
+    ...DEFAULT_YOLO_CLASSES.filter((name) => !isHiddenYoloClass(name)).map(catalogueMatchKey),
     ...LOAD_SIZES.map(catalogueMatchKey),
   ]);
   const items = await StandardItem.find({ isHidden: { $ne: true } })
@@ -464,8 +550,10 @@ function extensionFromContentType(contentType) {
 }
 
 function mapDetectApiBoxes(detections, imageWidth, imageHeight) {
-  return detections.map((detection) => {
+  const boxes = [];
+  for (const detection of detections) {
     const label = String(detection?.class || '').trim();
+    if (isHiddenYoloClass(label)) continue;
     const bbox = detection?.bbox || {};
     const x1 = Number(bbox.x1);
     const y1 = Number(bbox.y1);
@@ -487,7 +575,7 @@ function mapDetectApiBoxes(detections, imageWidth, imageHeight) {
       throw new Error('YOLO detect returned an invalid bounding box');
     }
 
-    return toYoloBox({
+    boxes.push(toYoloBox({
       x: ((x1 + x2) / 2) / imageWidth,
       y: ((y1 + y2) / 2) / imageHeight,
       width: widthPx / imageWidth,
@@ -495,8 +583,9 @@ function mapDetectApiBoxes(detections, imageWidth, imageHeight) {
       label,
       score: typeof detection.confidence === 'number' ? detection.confidence : undefined,
       source: 'yolo',
-    });
-  });
+    }));
+  }
+  return boxes;
 }
 
 function detectUrlWithNoAnnotate(predictUrl) {
@@ -586,6 +675,111 @@ async function enqueueQuotationImages(quotation) {
   });
 }
 
+function quoteEmailImagePublicId(messageId, attachmentId) {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${messageId}\n${attachmentId}`)
+    .digest('hex');
+  return `quote-email/${hash}`;
+}
+
+function quoteEmailImageUrl(publicId) {
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+  if (!cloudName) {
+    throw new Error('CLOUDINARY_CLOUD_NAME is not set');
+  }
+  return `https://res.cloudinary.com/${cloudName}/image/upload/${publicId}.jpg`;
+}
+
+function quoteFilePhotoAttachments(message) {
+  const {
+    listPhotoAttachmentsFromGmailMessage,
+  } = require('./gmailService');
+  const photos = listPhotoAttachmentsFromGmailMessage(message).filter(
+    (photo) => photo.attachmentRole === 'file_attachment'
+  );
+
+  const root = message?.payload;
+  const rootId = root?.body?.attachmentId;
+  const rootType = String(root?.mimeType || '').split(';')[0].trim().toLowerCase();
+  if (
+    rootId &&
+    rootType.startsWith('image/') &&
+    !photos.some((photo) => photo.attachmentId === rootId)
+  ) {
+    photos.push({
+      attachmentId: rootId,
+      filename: root.filename || 'photo.jpg',
+      mimeType: rootType,
+      attachmentRole: 'file_attachment',
+    });
+  }
+
+  return photos;
+}
+
+async function uploadQuoteEmailImage(buffer, messageId, photo) {
+  const publicId = quoteEmailImagePublicId(messageId, photo.attachmentId);
+  const mimeType = photo.mimeType || 'image/jpeg';
+  const uploaded = await cloudinary.uploader.upload(
+    `data:${mimeType};base64,${buffer.toString('base64')}`,
+    {
+      public_id: publicId,
+      resource_type: 'image',
+      overwrite: true,
+      unique_filename: false,
+      format: 'jpg',
+    }
+  );
+  if (!uploaded?.public_id) {
+    throw new Error(
+      `Cloudinary did not store quote image ${photo.filename || photo.attachmentId}`
+    );
+  }
+  return quoteEmailImageUrl(publicId);
+}
+
+/**
+ * Photo attachments on a quote email (sent from Gmail, not the quote form).
+ * Uploads each file to Cloudinary and enqueues that URL for labeling.
+ * Suggest-reply and stored quote items are left unchanged.
+ */
+async function enqueueQuoteEmailImages({ adminId, threadId, messageId, customerName, email }) {
+  if (!adminId || !threadId || !messageId) {
+    throw new Error('adminId, threadId and messageId are required to save quote email images');
+  }
+
+  const { getThread, downloadAttachmentBuffer } = require('./gmailService');
+  const thread = await getThread(adminId, threadId);
+  const message = (thread.messages || []).find((row) => row.id === messageId);
+  if (!message) {
+    throw new Error(`Quote email message ${messageId} was not found`);
+  }
+
+  const photos = quoteFilePhotoAttachments(message);
+  if (photos.length === 0) {
+    return { created: 0 };
+  }
+
+  const imageUrls = [];
+  for (const photo of photos) {
+    const buffer = await downloadAttachmentBuffer(adminId, message.id, photo.attachmentId);
+    if (!buffer?.length) {
+      throw new Error(
+        `Quote email image ${photo.filename || photo.attachmentId} was empty`
+      );
+    }
+    imageUrls.push(await uploadQuoteEmailImage(buffer, message.id, photo));
+  }
+
+  return enqueueImageJobs({
+    source: 'quotation',
+    customerName: customerName || '',
+    email: email || '',
+    imageUrls,
+  });
+}
+
 async function enqueueTaskImages(task, extraUrls = []) {
   if (!task) {
     return { created: 0 };
@@ -621,10 +815,13 @@ async function syncJobsFromOrders() {
     $or: [
       { clientObjectPhotos: { $elemMatch: HTTP_IMAGE_QUERY } },
       { 'additionalItems.items': HTTP_IMAGE_QUERY },
+      { 'initialConditionPhotos.items': HTTP_IMAGE_QUERY },
+      { 'intermediateConditionPhotos.items': HTTP_IMAGE_QUERY },
+      { 'finalConditionPhotos.items': HTTP_IMAGE_QUERY },
     ],
   })
     .select(
-      '_id firstName lastName email orderNumber clientObjectPhotos additionalItems'
+      '_id firstName lastName email orderNumber clientObjectPhotos additionalItems initialConditionPhotos intermediateConditionPhotos finalConditionPhotos'
     )
     .lean();
 
@@ -684,19 +881,55 @@ function toYoloRow(box, classIndex) {
   return `${classIndex} ${box.x} ${box.y} ${box.width} ${box.height}`;
 }
 
+function isLoadSizeLabel(name) {
+  return LOAD_SIZES.includes(canonicalClassName(name));
+}
+
+function plainAnnotationBox(box) {
+  const label = canonicalClassName(box?.label);
+  return {
+    x: Number(box.x),
+    y: Number(box.y),
+    width: Number(box.width),
+    height: Number(box.height),
+    label,
+    score: typeof box.score === 'number' ? box.score : undefined,
+    source: box.source === 'yolo' ? 'yolo' : 'human',
+  };
+}
+
+function splitAnnotationBoxes(boxes) {
+  const itemBoxes = [];
+  const loadBoxes = [];
+  for (const box of Array.isArray(boxes) ? boxes : []) {
+    if (!box || !String(box.label || '').trim()) continue;
+    const plain = plainAnnotationBox(box);
+    if (!plain.label) continue;
+    if (isLoadSizeLabel(plain.label)) loadBoxes.push(plain);
+    else itemBoxes.push(plain);
+  }
+  return { itemBoxes, loadBoxes };
+}
+
 function isPublishableJob(job) {
-  if (!job || !Array.isArray(job.boxes) || job.boxes.length === 0) return false;
-  const label = job.label || job.loadSize;
-  if (!label) return false;
-  if (job.category === 'load' && !LOAD_SIZES.includes(label)) return false;
-  return true;
+  if (!job || job.status !== 'labeled') return false;
+  const { itemBoxes, loadBoxes } = splitAnnotationBoxes(job.boxes);
+  if (job.category === 'mixed') return itemBoxes.length > 0 && loadBoxes.length > 0;
+  if (job.category === 'load') return loadBoxes.length > 0;
+  return itemBoxes.length > 0;
 }
 
 function labeledImagePayload(job, userId) {
-  const label = job.label || job.loadSize;
-  const category = job.category === 'load' || LOAD_SIZES.includes(label)
-    ? 'load'
-    : 'item';
+  const { itemBoxes, loadBoxes } = splitAnnotationBoxes(job.boxes);
+  const agreedSize = isLoadSizeLabel(job.loadSize)
+    ? canonicalClassName(job.loadSize)
+    : (loadBoxes[0] ? loadBoxes[0].label : null);
+  let category = 'item';
+  if (itemBoxes.length && agreedSize) category = 'mixed';
+  else if (agreedSize || job.category === 'load') category = 'load';
+  const label = category === 'load'
+    ? agreedSize
+    : (itemBoxes[0]?.label || canonicalClassName(job.label) || agreedSize);
   return {
     jobId: job._id,
     source: job.source || 'quotation',
@@ -708,16 +941,8 @@ function labeledImagePayload(job, userId) {
     email: job.email || '',
     category,
     label,
-    loadSize: LOAD_SIZES.includes(label) ? label : null,
-    boxes: job.boxes.map((box) => ({
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      label: box.label,
-      score: box.score,
-      source: box.source || 'human',
-    })),
+    loadSize: agreedSize || null,
+    boxes: [...itemBoxes, ...loadBoxes],
     labeledBy: userId || job.labeledBy || null,
     labeledAt: job.labeledAt || new Date(),
   };
@@ -776,6 +1001,7 @@ async function resetJobToUnlabeled(job) {
   job.predictedAt = null;
   job.labeledBy = null;
   job.category = keepLoadQueue ? 'load' : null;
+  job.loadLabels = [];
   await job.save();
   await publishLabeledImage(job, null);
   return job;
@@ -783,18 +1009,25 @@ async function resetJobToUnlabeled(job) {
 
 module.exports = {
   DEFAULT_YOLO_CLASSES,
+  HIDDEN_YOLO_CLASSES,
+  isHiddenYoloClass,
   LOAD_SIZES,
+  canonicalClassName,
+  renameLegacyFullLoadClass,
   isLabelingImageUrl,
   ensureDefaultClasses,
   nextYoloIndex,
   predictBoxes,
   enqueueQuotationImages,
+  enqueueQuoteEmailImages,
   enqueueTaskImages,
   enqueueImageJobs,
   syncJobsFromQuotations,
   syncJobsFromOrders,
   syncAllLabelingJobs,
   toYoloRow,
+  isLoadSizeLabel,
+  splitAnnotationBoxes,
   yoloClassNames,
   yamlNameForCatalogueItem,
   listCatalogueNamesMissingFromYaml,

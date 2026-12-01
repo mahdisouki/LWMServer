@@ -9,13 +9,37 @@ const Task = require('../models/Task');
 const TippingRequest = require('../models/TippingRequest');
 const Truck = require('../models/Truck');
 const Driver = require('../models/Driver');
-const Helper = require('../models/Helper');
 const RouteOptimizerProposal = require('../models/RouteOptimizerProposal');
+const RouteOptimizerJob = require('../models/RouteOptimizerJob');
 const { truckDisplayName } = require('../utils/truckHelpers');
+const {
+  assignTaskFromRouteSegment,
+  buildTaskOwnershipPlan,
+  persistTaskOwnershipPlan,
+  clearTaskAssignmentFilter,
+  clearTaskAssignmentUpdate,
+} = require('../utils/multiUnitTaskAssignment');
 const routeOptimizerService = require('../services/routeOptimizerService');
 const dailySheetController = require('./dailySheetController');
 const { getAssignedForDayFromRanges } = require('../services/unitAssignmentLogService');
+const { resolveTruckDayRouteCoords } = require('../services/truckRouteLocationService');
 const { cancelledVanTruckId } = require('../services/cancelledVanAssignment');
+const {
+  buildCallbackUrl,
+  createAndKickCompareGroupedJob,
+  claimGroupedJobForApply,
+  completeGroupedJobSuccess,
+  completeGroupedJobFailure,
+  assertCallbackSecret,
+} = require('../services/groupedRoutesJobService');
+const {
+  buildComparePreviewsCallbackUrl,
+  createAndKickComparePreviewsJob,
+  claimComparePreviewsJob,
+  completeComparePreviewsSuccess,
+  completeComparePreviewsFailure,
+  assertCallbackSecret: assertComparePreviewsCallbackSecret,
+} = require('../services/comparePreviewsJobService');
 const EXTERNAL_ROUTE_OPTIMIZER_URL =
   process.env.EXTERNAL_ROUTE_OPTIMIZER_URL || 'https://routeoptimiser.duckdns.org';
 /** External optimizer: manual job groups (POST body: date, truck_contexts, job_groups). */
@@ -80,6 +104,30 @@ function toLatLngFromGeoPoint(point) {
     return null;
   }
   return { lat: Number(lat), lng: Number(lng) };
+}
+
+/** Meet-only multi-unit: default 1; pass through to external optimizer as required_units. */
+function requiredUnitsFromTask(task) {
+  const n = Number(task?.requiredUnitCount);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.floor(n);
+}
+
+/** Convert resolveTruckDayRouteCoords point → external optimizer { lat, lng }. */
+function toLatLngFromRouteDayPoint(point) {
+  return toLatLngFromGeoPoint(point?.location) || toLatLngFromGeoPoint(point);
+}
+
+/**
+ * Effective unit start/end for optimizer payloads:
+ * truck.routeLocations[date] → helper → driver.
+ */
+async function resolveOptimizerStartEnd(truckId, dateStr, assignmentHint = null, truckDoc = null) {
+  const resolved = await resolveTruckDayRouteCoords(truckId, dateStr, assignmentHint, truckDoc);
+  return {
+    startLocation: toLatLngFromRouteDayPoint(resolved.start),
+    endLocation: toLatLngFromRouteDayPoint(resolved.end),
+  };
 }
 
 /**
@@ -287,6 +335,7 @@ async function buildOptimizerJobsFromSegments(segments, logPrefix = '[routeGroup
           typeof task.taskDuration === 'number' && task.taskDuration >= 0 ? task.taskDuration : 10,
         spaceOfVan:
           typeof task.spaceOfVan === 'number' && task.spaceOfVan >= 0 ? task.spaceOfVan : 0,
+        required_units: requiredUnitsFromTask(task),
         order,
         type,
       });
@@ -315,16 +364,18 @@ async function loadTrucksWithDriversForDate({ dateStr, requestedTruckIds }) {
     if (assignment.driverId) {
       const driver = await Driver.findById(assignment.driverId).select('_id');
       if (!driver) continue;
-      let helper = null;
-      if (assignment.helperId) {
-        helper = await Helper.findById(assignment.helperId).select('start_location end_location');
-      }
+      const { startLocation, endLocation } = await resolveOptimizerStartEnd(
+        t._id,
+        dateStr,
+        assignment,
+        t,
+      );
       trucksWithDrivers.push({
         truck: t,
         driverId: assignment.driverId,
         assignedVanId: assignment.vanId || null,
-        startLocation: helper ? toLatLngFromGeoPoint(helper.start_location) : null,
-        endLocation: helper ? toLatLngFromGeoPoint(helper.end_location) : null,
+        startLocation,
+        endLocation,
       });
     }
   }
@@ -719,12 +770,13 @@ async function persistExternalRoutes({
 }) {
   const consideredTruckIds = trucksWithDrivers.map(({ truck }) => truck._id);
   await Task.updateMany(
-    {
-      date: { $gte: startOfDay, $lte: endOfDay },
-      truckId: { $in: consideredTruckIds },
-    },
-    { $set: { truckId: null } }
+    clearTaskAssignmentFilter(startOfDay, endOfDay, consideredTruckIds),
+    clearTaskAssignmentUpdate()
   );
+
+  // Same task on multiple truck routes → pick one primary, rest escorts (LWMServer).
+  const ownershipPlan = buildTaskOwnershipPlan(routes);
+  await persistTaskOwnershipPlan(Task, ownershipPlan);
 
   const routeKeys = Object.keys(routes || {});
   let assignedCount = 0;
@@ -770,7 +822,8 @@ async function persistExternalRoutes({
         await TippingRequest.findByIdAndUpdate(taskId, { truckId: truck._id });
         truck.addTippingRequest(dateStr, taskId, order);
       } else {
-        await Task.findByIdAndUpdate(taskId, { truckId: truck._id });
+        // Ownership already persisted from plan; keep schedule entry on every unit.
+        await assignTaskFromRouteSegment(Task, taskId, truck._id, segment, ownershipPlan);
         truck.addTask(dateStr, taskId, order);
       }
 
@@ -1028,16 +1081,18 @@ async function calculateRoutesExternal(req, res) {
       if (assignment.driverId) {
         const driver = await Driver.findById(assignment.driverId).select('_id');
         if (!driver) continue;
-        let helper = null;
-        if (assignment.helperId) {
-          helper = await Helper.findById(assignment.helperId).select('start_location end_location');
-        }
+        const { startLocation, endLocation } = await resolveOptimizerStartEnd(
+          t._id,
+          dateStr,
+          assignment,
+          t,
+        );
         trucksWithDrivers.push({
           truck: t,
           driverId: assignment.driverId,
           assignedVanId: assignment.vanId || null,
-          startLocation: helper ? toLatLngFromGeoPoint(helper.start_location) : null,
-          endLocation: helper ? toLatLngFromGeoPoint(helper.end_location) : null,
+          startLocation,
+          endLocation,
         });
       }
     }
@@ -1112,12 +1167,12 @@ async function calculateRoutesExternal(req, res) {
     // Unassign tasks only for selected/considered trucks on this date so unrelated trucks are untouched.
     const consideredTruckIds = trucksWithDrivers.map(({ truck }) => truck._id);
     await Task.updateMany(
-      {
-        date: { $gte: startOfDay, $lte: endOfDay },
-        truckId: { $in: consideredTruckIds },
-      },
-      { $set: { truckId: null } }
+      clearTaskAssignmentFilter(startOfDay, endOfDay, consideredTruckIds),
+      clearTaskAssignmentUpdate()
     );
+
+    const ownershipPlan = buildTaskOwnershipPlan(routes);
+    await persistTaskOwnershipPlan(Task, ownershipPlan);
 
     // Persist assignment: clear old routes for this date on each truck, then assign new order
     let assignedCount = 0;
@@ -1168,7 +1223,7 @@ async function calculateRoutesExternal(req, res) {
           await TippingRequest.findByIdAndUpdate(taskId, { truckId: truck._id });
           truck.addTippingRequest(dateStr, taskId, order);
         } else {
-          await Task.findByIdAndUpdate(taskId, { truckId: truck._id });
+          await assignTaskFromRouteSegment(Task, taskId, truck._id, segment, ownershipPlan);
           truck.addTask(dateStr, taskId, order);
         }
 
@@ -1218,11 +1273,12 @@ async function calculateRoutesExternal(req, res) {
 
 /**
  * POST /api/route-optimizer/external/grouped-routes
- * Same flow as calculate-routes, but forwards to the external /api/v1/compare-grouped endpoint,
- * which compares calculate-routes and grouped-routes and returns the winner.
- * Body: { date: string|Date, truckIds?: string[], selectedTruckIds?: string[],
- *   vanCurrentCapacities?: Record<string, number>, include_tipping?: boolean }
- * Returns: { success, winner, winner_reason, routes, api_calls_used } from external API.
+ * Async: returns 202 { jobId, status: "processing" } immediately.
+ * Python runs compare-grouped in background and POSTs results to
+ * /external/grouped-routes/callback; Node then persists + socket-emits
+ * `routeOptimizer:groupedDone`.
+ *
+ * Body: { date, truckIds?, selectedTruckIds?, vanCurrentCapacities?, include_tipping? }
  */
 async function calculateRoutesExternalArea(req, res) {
   try {
@@ -1232,10 +1288,6 @@ async function calculateRoutesExternalArea(req, res) {
     }
 
     const dateStr = inputDate.toISOString().split('T')[0];
-    const startOfDay = new Date(inputDate);
-    startOfDay.setUTCHours(0, 0, 0, 0);
-    const endOfDay = new Date(inputDate);
-    endOfDay.setUTCHours(23, 59, 59, 999);
 
     const requestedTruckIds = Array.isArray(req.body.truckIds)
       ? req.body.truckIds
@@ -1243,10 +1295,12 @@ async function calculateRoutesExternalArea(req, res) {
         ? req.body.selectedTruckIds
         : null;
 
-    const hasTruckSelection = Array.isArray(requestedTruckIds) && requestedTruckIds.length > 0;
+    const hasTruckSelection =
+      Array.isArray(requestedTruckIds) && requestedTruckIds.length > 0;
 
-    // Use UnitAssignmentLogRange to determine which driver is on which truck for this day
-    const truckQuery = hasTruckSelection ? { _id: { $in: requestedTruckIds } } : {};
+    const truckQuery = hasTruckSelection
+      ? { _id: { $in: requestedTruckIds } }
+      : {};
     const allTrucks = await Truck.find(truckQuery).populate('vanId');
 
     if (hasTruckSelection && !allTrucks.length) {
@@ -1261,16 +1315,18 @@ async function calculateRoutesExternalArea(req, res) {
       if (assignment.driverId) {
         const driver = await Driver.findById(assignment.driverId).select('_id');
         if (!driver) continue;
-        let helper = null;
-        if (assignment.helperId) {
-          helper = await Helper.findById(assignment.helperId).select('start_location end_location');
-        }
+        const { startLocation, endLocation } = await resolveOptimizerStartEnd(
+          t._id,
+          dateStr,
+          assignment,
+          t,
+        );
         trucksWithDrivers.push({
           truck: t,
           driverId: assignment.driverId,
           assignedVanId: assignment.vanId || null,
-          startLocation: helper ? toLatLngFromGeoPoint(helper.start_location) : null,
-          endLocation: helper ? toLatLngFromGeoPoint(helper.end_location) : null,
+          startLocation,
+          endLocation,
         });
       }
     }
@@ -1281,29 +1337,32 @@ async function calculateRoutesExternalArea(req, res) {
       });
     }
 
-    console.log('[RouteOptimizer:area] date=%s trucksWithDrivers=%d', dateStr, trucksWithDrivers.length);
-    trucksWithDrivers.forEach(({ truck, driverId }, i) => {
-      console.log(
-        '[RouteOptimizer:area] truck[%d] _id=%s name=%s driverId=%s',
-        i,
-        truck._id.toString(),
-        truckDisplayName(truck),
-        driverId.toString()
-      );
-    });
+    console.log(
+      '[RouteOptimizer:area] date=%s trucksWithDrivers=%d (async job)',
+      dateStr,
+      trucksWithDrivers.length
+    );
 
     const vanIdsInScope = new Set(
       trucksWithDrivers
-        .map(({ assignedVanId }) => (assignedVanId ? assignedVanId.toString() : null))
+        .map(({ assignedVanId }) =>
+          assignedVanId ? assignedVanId.toString() : null
+        )
         .filter(Boolean)
     );
-    const rawVanCaps = req.body.vanCurrentCapacities ?? req.body.van_current_capacities;
+    const rawVanCaps =
+      req.body.vanCurrentCapacities ?? req.body.van_current_capacities;
     const vanCapsNormalized = normalizeVanCurrentCapacitiesMap(rawVanCaps);
-    const vanCapsForOptimizer = filterVanCapacitiesToScope(vanCapsNormalized, vanIdsInScope);
-    const includeTippingRaw = req.body.include_tipping ?? req.body.includeTipping;
-    const includeTipping = includeTippingRaw === true || includeTippingRaw === 'true';
+    const vanCapsForOptimizer = filterVanCapacitiesToScope(
+      vanCapsNormalized,
+      vanIdsInScope
+    );
+    const includeTippingRaw =
+      req.body.include_tipping ?? req.body.includeTipping;
+    const includeTipping =
+      includeTippingRaw === true || includeTippingRaw === 'true';
 
-    const payload = {
+    const requestPayload = {
       date: dateStr,
       include_tipping: includeTipping,
       truck_contexts: trucksWithDrivers.map(
@@ -1316,140 +1375,183 @@ async function calculateRoutesExternalArea(req, res) {
       ),
     };
     if (vanCapsForOptimizer) {
-      payload.van_current_capacities = vanCapsForOptimizer;
-    }
-    console.log("payload", payload);
-    const { data, status } = await axios.post(
-      `${EXTERNAL_ROUTE_OPTIMIZER_URL}/api/v1/compare-grouped`,
-      payload,
-      {
-        timeout: 120000,
-        validateStatus: () => true,
-        headers: { 'Content-Type': 'application/json' },
-      }
-    );
-
-    if (status !== 200) {
-      if (data?.detail && Array.isArray(data.detail)) {
-        console.error('[RouteOptimizer:area] validation errors (full):', JSON.stringify(data.detail, null, 2));
-      } else {
-        console.log(data);
-      }
-      return res.status(status >= 500 ? 502 : status).json({
-        message: data?.detail || data?.message || 'External route optimizer request failed',
-        ...(data && typeof data === 'object' && { detail: data }),
-      });
-    }
-    console.log(data.routes);
-    const routes = data.routes || {};
-    const routeKeys = Object.keys(routes);
-    console.log('[RouteOptimizer:area] external response route keys (%d): %s', routeKeys.length, routeKeys.join(', '));
-
-    // Unassign tasks only for selected/considered trucks on this date so unrelated trucks are untouched.
-    const consideredTruckIds = trucksWithDrivers.map(({ truck }) => truck._id);
-    await Task.updateMany(
-      {
-        date: { $gte: startOfDay, $lte: endOfDay },
-        truckId: { $in: consideredTruckIds },
-      },
-      { $set: { truckId: null } }
-    );
-
-    // Persist assignment: clear old routes for this date on each truck, then assign new order
-    let assignedCount = 0;
-    for (const routeKey of routeKeys) {
-      // New response: routeKey is truck_id (Truck._id)
-      const entry = trucksWithDrivers.find(({ truck }) => truck._id.toString() === routeKey);
-      if (!entry) {
-        console.log('[RouteOptimizer:area] routeKey=%s no truck/driver assignment matched (skip)', routeKey);
-        continue;
-      }
-      const { truck } = entry;
-      console.log(
-        '[RouteOptimizer:area] routeKey=%s matched truck name=%s _id=%s (by truckId)',
-        routeKey,
-        truckDisplayName(truck),
-        truck._id.toString()
-      );
-      // Remove old routes for this date so we don't duplicate tasks
-      if (!truck.tasks) truck.tasks = new Map();
-      truck.tasks.set(dateStr, []);
-      truck.markModified('tasks');
-
-      // New response format: routes[truckId].route_segments is an array of objects:
-      // { taskId, type, order, ... }
-      const routeSegments = Array.isArray(routes[routeKey].route_segments)
-        ? routes[routeKey].route_segments
-        : [];
-      let assignedThisTruck = 0;
-      const missingTaskIds = [];
-      for (let i = 0; i < routeSegments.length; i++) {
-        const segment = routeSegments[i];
-        if (!segment || typeof segment !== 'object') continue;
-
-        const rawTaskId = segment.taskId;
-        const taskId = typeof rawTaskId === 'string'
-          ? rawTaskId
-          : (rawTaskId && typeof rawTaskId === 'object' && rawTaskId.$oid ? rawTaskId.$oid : null);
-
-        if (!taskId) {
-          missingTaskIds.push(String(rawTaskId));
-          continue;
-        }
-
-        const order = Number.isFinite(Number(segment.order)) ? Number(segment.order) : (i + 1);
-        const segType = segment.type === 'TippingRequest' ? 'TippingRequest' : 'task';
-
-        if (segType === 'TippingRequest') {
-          await TippingRequest.findByIdAndUpdate(taskId, { truckId: truck._id });
-          truck.addTippingRequest(dateStr, taskId, order);
-        } else {
-          await Task.findByIdAndUpdate(taskId, { truckId: truck._id });
-          truck.addTask(dateStr, taskId, order);
-        }
-
-        assignedCount += 1;
-        assignedThisTruck += 1;
-      }
-      if (missingTaskIds.length) {
-        console.log('[RouteOptimizer:area] truck %s: segments without valid taskId: %s', truckDisplayName(truck), missingTaskIds.join(', '));
-      }
-      console.log('[RouteOptimizer:area] truck %s: assigned %d tasks (total so far %d)', truckDisplayName(truck), assignedThisTruck, assignedCount);
-      await truck.save();
-    }
-    console.log('[RouteOptimizer:area] persist done assignedCount=%d', assignedCount);
-
-    try {
-      const mockReq = { body: { date: dateStr } };
-      const mockRes = { status: () => ({ json: () => {} }), json: () => {} };
-      await dailySheetController.updateExistingDailySheets(mockReq, mockRes);
-    } catch (dailySheetErr) {
-      console.error('Route optimizer area: daily sheet sync error', dailySheetErr);
+      requestPayload.van_current_capacities = vanCapsForOptimizer;
     }
 
-    const externalSummary = data.summary && typeof data.summary === 'object' ? data.summary : {};
-    return res.status(200).json({
-      success: data.success !== false,
-      winner: data.winner ?? null,
-      winner_reason: data.winner_reason ?? null,
-      routes,
-      api_calls_used: data.api_calls_used ?? 0,
-      summary: {
-        date: dateStr,
-        trucks_used: Object.keys(routes).length,
-        ...externalSummary,
-        assigned: assignedCount,
-      },
+    const truckIds = trucksWithDrivers.map(({ truck }) => truck._id);
+    const createdBy = req.user?._id || req.user?.userId || null;
+    const callbackUrl = buildCallbackUrl(req);
+
+    const job = await createAndKickCompareGroupedJob({
+      dateStr,
+      truckIds,
+      requestPayload,
+      createdBy,
+      callbackUrl,
+    });
+
+    return res.status(202).json({
+      success: true,
+      status: 'processing',
+      jobId: job.jobId,
+      date: dateStr,
+      message:
+        'Grouped routes started. Listen for socket event routeOptimizer:groupedDone or GET /external/grouped-routes/jobs/:jobId',
+      callbackUrl,
     });
   } catch (error) {
     console.error('Route optimizer external grouped-routes error:', error);
     if (isOptimizerTransportFailure(error)) {
-      const { status, body } = responseFromOptimizerNetworkError(error, 'grouped-routes');
+      const { status, body } = responseFromOptimizerNetworkError(
+        error,
+        'grouped-routes'
+      );
       return res.status(status).json(body);
     }
     return res.status(500).json({
       message: 'External grouped routes failed',
       error: error.response?.data || error.message,
+    });
+  }
+}
+
+/**
+ * POST /api/route-optimizer/external/grouped-routes/callback
+ * Called by Python when compare-grouped finishes.
+ * Acks quickly (200) then persists routes in the background so Python's
+ * short callback timeout does not retry and double-assign.
+ * Body: { job_id, status: "done"|"failed", routes?, winner?, winner_reason?, error?, ... }
+ */
+async function groupedRoutesCallback(req, res) {
+  try {
+    if (!assertCallbackSecret(req)) {
+      return res.status(401).json({ message: 'Invalid callback secret' });
+    }
+
+    const jobId = String(
+      req.body?.job_id || req.body?.jobId || ''
+    ).trim();
+    if (!jobId) {
+      return res.status(400).json({ message: 'job_id is required' });
+    }
+
+    const existing = await RouteOptimizerJob.findOne({ jobId }).lean();
+    if (!existing) {
+      return res.status(404).json({ message: 'Job not found', jobId });
+    }
+
+    if (
+      existing.status === 'done' ||
+      existing.status === 'failed' ||
+      existing.status === 'applying'
+    ) {
+      return res.status(200).json({
+        success: true,
+        message:
+          existing.status === 'applying'
+            ? 'Job already applying'
+            : 'Job already finalized',
+        jobId,
+        status: existing.status,
+      });
+    }
+
+    const cbStatus = String(req.body?.status || 'done').toLowerCase();
+    const isFailure = cbStatus === 'failed' || cbStatus === 'error';
+
+    if (!isFailure && (!req.body?.routes || typeof req.body.routes !== 'object')) {
+      return res.status(400).json({
+        message: 'routes object is required for a successful callback',
+        jobId,
+      });
+    }
+
+    const claimed = await claimGroupedJobForApply(jobId);
+    if (!claimed) {
+      const again = await RouteOptimizerJob.findOne({ jobId }).lean();
+      return res.status(200).json({
+        success: true,
+        message: 'Job already claimed or finalized',
+        jobId,
+        status: again?.status || 'unknown',
+      });
+    }
+
+    // Snapshot body for background work, then ack Python immediately.
+    const payload = { ...req.body };
+    const failureMessage =
+      payload.error || payload.message || 'Python reported failure';
+
+    setImmediate(() => {
+      const run = isFailure
+        ? completeGroupedJobFailure(claimed, failureMessage)
+        : completeGroupedJobSuccess(claimed, payload);
+
+      run.catch(async (err) => {
+        console.error(
+          '[RouteOptimizer:groupedJob] background apply failed jobId=%s:',
+          jobId,
+          err.message
+        );
+        try {
+          const fresh = await RouteOptimizerJob.findOne({ jobId });
+          if (fresh && fresh.status === 'applying') {
+            await completeGroupedJobFailure(fresh, err.message);
+          }
+        } catch (e) {
+          console.error(
+            '[RouteOptimizer:groupedJob] mark failed after apply error:',
+            e.message
+          );
+        }
+      });
+    });
+
+    return res.status(200).json({
+      success: true,
+      jobId,
+      status: 'applying',
+      message: 'Callback accepted; applying routes in background',
+    });
+  } catch (error) {
+    console.error('[RouteOptimizer:groupedJob] callback error:', error);
+    return res.status(500).json({
+      message: 'Grouped routes callback failed',
+      error: error.message,
+    });
+  }
+}
+
+/**
+ * GET /api/route-optimizer/external/grouped-routes/jobs/:jobId
+ */
+async function getGroupedRoutesJob(req, res) {
+  try {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!jobId) {
+      return res.status(400).json({ message: 'jobId is required' });
+    }
+
+    const job = await RouteOptimizerJob.findOne({ jobId }).lean();
+    if (!job) {
+      return res.status(404).json({ message: 'Job not found', jobId });
+    }
+
+    return res.status(200).json({
+      success: true,
+      jobId: job.jobId,
+      status: job.status,
+      date: job.date,
+      assignedCount: job.assignedCount || 0,
+      error: job.error || null,
+      result: job.result || null,
+      createdAt: job.createdAt,
+      completedAt: job.completedAt,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Failed to load grouped routes job',
+      error: error.message,
     });
   }
 }
@@ -1807,6 +1909,7 @@ async function recalculateTruckRoute(req, res) {
             typeof task.taskDuration === 'number' && task.taskDuration >= 0 ? task.taskDuration : 10,
           spaceOfVan:
             typeof task.spaceOfVan === 'number' && task.spaceOfVan >= 0 ? task.spaceOfVan : 0,
+          required_units: requiredUnitsFromTask(task),
           order,
           type,
         });
@@ -1836,10 +1939,12 @@ async function recalculateTruckRoute(req, res) {
     }
 
     const assignment = await getAssignedForDayFromRanges(truck._id, dateStr);
-    let helper = null;
-    if (assignment.helperId) {
-      helper = await Helper.findById(assignment.helperId).select('start_location end_location');
-    }
+    const { startLocation, endLocation } = await resolveOptimizerStartEnd(
+      truck._id,
+      dateStr,
+      assignment,
+      truck,
+    );
 
     const payload = {
       jobs,
@@ -1848,8 +1953,8 @@ async function recalculateTruckRoute(req, res) {
         {
           van_id: assignment.vanId ? assignment.vanId.toString() : null,
           truck_id: truck._id.toString(),
-          start_location: helper ? toLatLngFromGeoPoint(helper.start_location) : null,
-          end_location: helper ? toLatLngFromGeoPoint(helper.end_location) : null,
+          start_location: startLocation,
+          end_location: endLocation,
         },
       ],
     };
@@ -1930,7 +2035,7 @@ async function recalculateTruckRoute(req, res) {
           await TippingRequest.findByIdAndUpdate(taskIdStr, { truckId: truck._id });
           truck.addTippingRequest(dateStr, taskIdStr, order);
         } else {
-          await Task.findByIdAndUpdate(taskIdStr, { truckId: truck._id });
+          await assignTaskFromRouteSegment(Task, taskIdStr, truck._id, segment);
           truck.addTask(dateStr, taskIdStr, order);
         }
       }
@@ -2108,6 +2213,7 @@ async function refreshRoute(req, res) {
             typeof task.taskDuration === 'number' && task.taskDuration >= 0 ? task.taskDuration : 10,
           spaceOfVan:
             typeof task.spaceOfVan === 'number' && task.spaceOfVan >= 0 ? task.spaceOfVan : 0,
+          required_units: requiredUnitsFromTask(task),
           order,
           type,
         });
@@ -2137,10 +2243,12 @@ async function refreshRoute(req, res) {
     }
 
     const assignment = await getAssignedForDayFromRanges(truck._id, dateStr);
-    let helper = null;
-    if (assignment.helperId) {
-      helper = await Helper.findById(assignment.helperId).select('start_location end_location');
-    }
+    const { startLocation, endLocation } = await resolveOptimizerStartEnd(
+      truck._id,
+      dateStr,
+      assignment,
+      truck,
+    );
 
     const payload = {
       jobs,
@@ -2149,8 +2257,8 @@ async function refreshRoute(req, res) {
         {
           van_id: assignment.vanId ? assignment.vanId.toString() : null,
           truck_id: truck._id.toString(),
-          start_location: helper ? toLatLngFromGeoPoint(helper.start_location) : null,
-          end_location: helper ? toLatLngFromGeoPoint(helper.end_location) : null,
+          start_location: startLocation,
+          end_location: endLocation,
         },
       ],
     };
@@ -2231,7 +2339,7 @@ async function refreshRoute(req, res) {
           await TippingRequest.findByIdAndUpdate(taskIdStr, { truckId: truck._id });
           truck.addTippingRequest(dateStr, taskIdStr, order);
         } else {
-          await Task.findByIdAndUpdate(taskIdStr, { truckId: truck._id });
+          await assignTaskFromRouteSegment(Task, taskIdStr, truck._id, segment);
           truck.addTask(dateStr, taskIdStr, order);
         }
       }
@@ -2421,13 +2529,17 @@ async function requestBestTippingPlace(req, res) {
         lat: Number(lastCompleted.lat),
         lng: Number(lastCompleted.lng),
       };
-    } else if (selectedAssignment?.helperId) {
-      const helper = await Helper.findById(selectedAssignment.helperId).select('start_location');
-      const helperStart = helper ? toLatLngFromGeoPoint(helper.start_location) : null;
-      if (helperStart) {
+    } else if (selectedAssignment) {
+      const { startLocation } = await resolveOptimizerStartEnd(
+        selectedTruck._id,
+        dateStr,
+        selectedAssignment,
+        selectedTruck,
+      );
+      if (startLocation) {
         lastCompletedJobLocation = {
-          lat: Number(helperStart.lat),
-          lng: Number(helperStart.lng),
+          lat: Number(startLocation.lat),
+          lng: Number(startLocation.lng),
         };
       }
     }
@@ -2490,10 +2602,266 @@ async function requestBestTippingPlace(req, res) {
 }
 
 /**
+ * Persist auto/custom preview proposals and build the client options payload.
+ */
+async function storeComparePreviewOptions({
+  dateStr,
+  truckIds,
+  trucksInScope,
+  autoResult,
+  customResult,
+  externalComparison,
+  compareMode,
+  jobGroupIds,
+  createdBy,
+}) {
+  const comparisonId = crypto.randomUUID();
+  const expiresAt = new Date(Date.now() + ROUTE_PROPOSAL_TTL_MS);
+
+  /** @type {Array<object>} */
+  const options = [];
+  const variantDefs = [
+    { variant: 'auto', label: 'Automatic assignment', result: autoResult },
+    { variant: 'custom', label: 'Manual job groups', result: customResult },
+  ];
+
+  for (const def of variantDefs) {
+    if (!def.result?.ok) {
+      options.push({
+        previewId: null,
+        variant: def.variant,
+        label: def.label,
+        available: false,
+        error: def.result?.error || `${def.label} unavailable`,
+        detail: def.result?.detail,
+      });
+      continue;
+    }
+
+    const metrics = buildRoutePreviewMetrics(def.result.routes, trucksInScope, {
+      fleetTotalDurationMin: def.result.fleetTotalDurationMin,
+      fleetTotalDurationDisplay: def.result.fleetTotalDurationDisplay,
+    });
+    const routesWithComparison = enrichRouteMetricsWithComparison(
+      metrics.routes,
+      externalComparison,
+      def.variant
+    );
+
+    const proposal = await RouteOptimizerProposal.create({
+      comparisonId,
+      variant: def.variant,
+      date: dateStr,
+      truckIds,
+      status: 'pending',
+      optimizerMode: def.result.optimizerMode,
+      routes: def.result.routes,
+      externalSummary: def.result.externalSummary || {},
+      apiCallsUsed: def.result.apiCallsUsed ?? 0,
+      jobGroupIds: def.variant === 'custom' ? jobGroupIds : [],
+      createdBy,
+      expiresAt,
+    });
+
+    options.push({
+      previewId: proposal._id,
+      variant: def.variant,
+      label: def.label,
+      available: true,
+      optimizerMode: def.result.optimizerMode,
+      apiCallsUsed: def.result.apiCallsUsed ?? 0,
+      routes: routesWithComparison,
+      fleetTotalDurationMin: metrics.fleetTotalDurationMin,
+      fleetTotalDurationDisplay: metrics.fleetTotalDurationDisplay,
+      fleetTotalDistanceKm: metrics.fleetTotalDistanceKm,
+      summary: {
+        date: dateStr,
+        trucks_used: routesWithComparison.length,
+        ...(def.result.externalSummary &&
+        typeof def.result.externalSummary === 'object'
+          ? def.result.externalSummary
+          : {}),
+      },
+    });
+  }
+
+  const anyAvailable = options.some((o) => o.available);
+  return {
+    success: anyAvailable,
+    comparisonId,
+    date: dateStr,
+    expiresAt: expiresAt.toISOString(),
+    compareMode,
+    comparison: externalComparison,
+    options,
+  };
+}
+
+/**
+ * Finalize from Python compare-routes payload (callback or sync 200).
+ * Exported for comparePreviewsJobService (lazy require).
+ */
+async function finalizeComparePreviewsFromExternalData(job, externalData) {
+  await expireStaleRouteProposals();
+
+  const dateStr = job.date;
+  const truckIds = job.truckIds || [];
+  const jobGroupIds = Array.isArray(job.jobContext?.jobGroupIds)
+    ? job.jobContext.jobGroupIds
+    : [];
+  const createdBy = job.createdBy || null;
+
+  const loaded = await loadTrucksWithDriversForDate({
+    dateStr,
+    requestedTruckIds: truckIds.map((id) => String(id)),
+  });
+  if (!loaded.ok) {
+    throw new Error(loaded.message || 'Failed to reload trucks for previews');
+  }
+  const trucksInScope = loaded.trucksWithDrivers;
+
+  // Reuse parser via resolveCompareRoutesExternal shape when possible.
+  const autoRoutes = externalData?.calculate_routes?.routes;
+  const customRoutes = externalData?.custom?.routes;
+  const hasAnyRoutes =
+    (autoRoutes && typeof autoRoutes === 'object') ||
+    (customRoutes && typeof customRoutes === 'object');
+
+  if (!hasAnyRoutes && externalData?.__dualFallback) {
+    return storeComparePreviewOptions({
+      dateStr,
+      truckIds,
+      trucksInScope,
+      autoResult: externalData.autoResult,
+      customResult: externalData.customResult,
+      externalComparison: null,
+      compareMode: 'dual-fallback',
+      jobGroupIds,
+      createdBy,
+    });
+  }
+
+  if (!hasAnyRoutes) {
+    throw new Error('Compare-routes callback missing calculate_routes/custom routes');
+  }
+
+  // Parse callback/sync body locally — do not call Python again.
+  const autoBlock = externalData.calculate_routes || {};
+  const customBlock = externalData.custom || {};
+  const comparison =
+    externalData.comparison && typeof externalData.comparison === 'object'
+      ? externalData.comparison
+      : null;
+  const fleet = comparison?.fleet || {};
+  const autoRoutesMap =
+    autoBlock.routes && typeof autoBlock.routes === 'object' ? autoBlock.routes : {};
+  const customRoutesMap =
+    customBlock.routes && typeof customBlock.routes === 'object'
+      ? customBlock.routes
+      : {};
+
+  const buildVariant = (block, routesMap, variant, fleetKey, fleetDisplayKey) => {
+    const hasRoutes = Object.keys(routesMap).length > 0;
+    const blockOk = block.success !== false;
+    return {
+      ok: blockOk && hasRoutes,
+      routes: routesMap,
+      apiCallsUsed: block.api_calls_used ?? 0,
+      optimizerMode: `compare-routes/${variant}`,
+      externalSummary: {
+        ...(block.summary && typeof block.summary === 'object' ? block.summary : {}),
+        comparison,
+      },
+      fleetTotalDurationMin: parseDrivingTimeMin(fleet[fleetKey]),
+      fleetTotalDurationDisplay: fleet[fleetDisplayKey] ?? null,
+      error:
+        !blockOk || !hasRoutes
+          ? block.message ||
+            block.error ||
+            (typeof block.detail === 'string' ? block.detail : null) ||
+            `${variant} routes unavailable`
+          : null,
+    };
+  };
+
+  return storeComparePreviewOptions({
+    dateStr,
+    truckIds,
+    trucksInScope,
+    autoResult: buildVariant(
+      autoBlock,
+      autoRoutesMap,
+      'auto',
+      'calculate_routes_total',
+      'calculate_routes_total'
+    ),
+    customResult: buildVariant(
+      customBlock,
+      customRoutesMap,
+      'custom',
+      'custom_total',
+      'custom_total'
+    ),
+    externalComparison: comparison,
+    compareMode: 'compare-routes',
+    jobGroupIds,
+    createdBy,
+  });
+}
+
+/**
+ * When Python compare-routes is unavailable: dual local calls.
+ * Returns a marker object consumed by completeComparePreviewsSuccess.
+ */
+async function finalizeComparePreviewsDualFallback(job) {
+  const dateStr = job.date;
+  const truckIds = job.truckIds || [];
+  const jobGroups = Array.isArray(job.jobContext?.jobGroups)
+    ? job.jobContext.jobGroups
+    : [];
+  const job_groups = job.requestPayload?.job_groups || [];
+
+  const loaded = await loadTrucksWithDriversForDate({
+    dateStr,
+    requestedTruckIds: truckIds.map((id) => String(id)),
+  });
+  if (!loaded.ok) {
+    throw new Error(loaded.message || 'Failed to reload trucks for dual fallback');
+  }
+  const trucksInScope = loaded.trucksWithDrivers;
+
+  const basePayload = {
+    date: dateStr,
+    truck_contexts: job.requestPayload?.truck_contexts || [],
+  };
+  if (job.requestPayload?.van_current_capacities) {
+    basePayload.van_current_capacities =
+      job.requestPayload.van_current_capacities;
+  }
+
+  const [autoResult, customResult] = await Promise.all([
+    resolveAutoRoutes(basePayload),
+    resolveCustomGroupRoutes({
+      basePayload: { ...basePayload, job_groups },
+      job_groups,
+      jobGroups,
+      trucksInScope,
+      dateStr,
+    }),
+  ]);
+
+  return {
+    __dualFallback: true,
+    autoResult,
+    customResult,
+  };
+}
+
+/**
  * POST /api/route-optimizer/external/compare-route-previews
- * Calls external POST /api/v1/compare-routes (auto + custom in one call), stores two previews (no DB assign).
- * Falls back to parallel /calculate-routes + /custom if compare-routes is unavailable.
- * Body: { date, truckIds?, jobGroups|groups|jobs, vanCurrentCapacities?, respectTimeSlots? }
+ * Async: returns 202 { jobId, status: "processing" }.
+ * Python compare-routes runs in background and callbacks Node; socket
+ * `routeOptimizer:comparePreviewsDone` carries preview options.
  */
 async function compareRoutePreviews(req, res) {
   try {
@@ -2519,16 +2887,21 @@ async function compareRoutePreviews(req, res) {
         ? req.body.selectedTruckIds
         : null;
 
-    const loaded = await loadTrucksWithDriversForDate({ dateStr, requestedTruckIds });
+    const loaded = await loadTrucksWithDriversForDate({
+      dateStr,
+      requestedTruckIds,
+    });
     if (!loaded.ok) {
       return res.status(loaded.status).json({ message: loaded.message });
     }
 
-    const { trucksWithDrivers } = loaded;
-    const trucksInScope = trucksWithDrivers;
+    const trucksInScope = loaded.trucksWithDrivers;
     const truckIds = trucksInScope.map(({ truck }) => truck._id);
 
-    const builtGroups = await buildJobGroupsForPayload(jobGroups, '[comparePreviews]');
+    const builtGroups = await buildJobGroupsForPayload(
+      jobGroups,
+      '[comparePreviews]'
+    );
     if (!builtGroups.ok) {
       return res.status(400).json({
         message: builtGroups.message,
@@ -2539,156 +2912,49 @@ async function compareRoutePreviews(req, res) {
 
     const vanCapsForOptimizer = buildVanCapsForTrucks(req.body, trucksInScope);
     const truck_contexts = buildTruckContextsPayload(trucksInScope);
-    const basePayload = attachVanCapsToPayload(
-      {
-        date: dateStr,
-        truck_contexts,
-      },
-      vanCapsForOptimizer
-    );
+
+    const requestPayload = {
+      date: dateStr,
+      truck_contexts,
+      job_groups: builtGroups.job_groups,
+      respect_time_slots:
+        req.body.respectTimeSlots ?? req.body.respect_time_slots ?? false,
+      van_capacity: req.body.vanCapacity ?? req.body.van_capacity ?? null,
+    };
+    if (vanCapsForOptimizer) {
+      requestPayload.van_current_capacities = vanCapsForOptimizer;
+    }
 
     console.log(
-      '[RouteOptimizer:compare] date=%s jobGroups=%d trucks=%d',
+      '[RouteOptimizer:compare] date=%s jobGroups=%d trucks=%d (async job)',
       dateStr,
       builtGroups.job_groups.length,
       trucksInScope.length
     );
 
-    let externalComparison = null;
-    let compareMode = 'compare-routes';
-    /** @type {{ ok: boolean, routes?: object, error?: string, detail?: unknown, optimizerMode?: string, apiCallsUsed?: number, externalSummary?: object, fleetTotalDurationMin?: number|null, fleetTotalDurationDisplay?: string|null }} */
-    let autoResult;
-    /** @type {typeof autoResult} */
-    let customResult;
+    const createdBy = req.user?._id || req.user?.userId || null;
+    const callbackUrl = buildComparePreviewsCallbackUrl(req);
 
-    const compareBundle = await resolveCompareRoutesExternal({
+    const job = await createAndKickComparePreviewsJob({
       dateStr,
-      truck_contexts,
-      job_groups: builtGroups.job_groups,
-      vanCapsForOptimizer,
-      reqBody: req.body,
+      truckIds,
+      requestPayload,
+      jobContext: {
+        jobGroupIds: builtGroups.job_groups.map((g) => g.group_id),
+        jobGroups,
+      },
+      createdBy,
+      callbackUrl,
     });
 
-    if (compareBundle.ok) {
-      externalComparison = compareBundle.comparison;
-      autoResult = compareBundle.auto;
-      customResult = compareBundle.custom;
-      console.log('[RouteOptimizer:compare] external compare-routes OK');
-    } else if (compareBundle.fallback) {
-      compareMode = 'dual-fallback';
-      console.log(
-        '[RouteOptimizer:compare] compare-routes unavailable (HTTP %s), dual-call fallback',
-        compareBundle.status
-      );
-      [autoResult, customResult] = await Promise.all([
-        resolveAutoRoutes(basePayload),
-        resolveCustomGroupRoutes({
-          basePayload: { ...basePayload, job_groups: builtGroups.job_groups },
-          job_groups: builtGroups.job_groups,
-          jobGroups,
-          trucksInScope,
-          dateStr,
-        }),
-      ]);
-    } else {
-      return res.status(compareBundle.status || 502).json({
-        message: compareBundle.error || 'Compare routes failed',
-        ...(compareBundle.detail && typeof compareBundle.detail === 'object'
-          ? { detail: compareBundle.detail }
-          : {}),
-      });
-    }
-
-    const comparisonId = crypto.randomUUID();
-    const expiresAt = new Date(Date.now() + ROUTE_PROPOSAL_TTL_MS);
-    const createdBy = req.user?._id || null;
-    const jobGroupIds = builtGroups.job_groups.map((g) => g.group_id);
-
-    /** @type {Array<object>} */
-    const options = [];
-
-    const variantDefs = [
-      {
-        variant: 'auto',
-        label: 'Automatic assignment',
-        result: autoResult,
-      },
-      {
-        variant: 'custom',
-        label: 'Manual job groups',
-        result: customResult,
-      },
-    ];
-
-    for (const def of variantDefs) {
-      if (!def.result?.ok) {
-        options.push({
-          previewId: null,
-          variant: def.variant,
-          label: def.label,
-          available: false,
-          error: def.result?.error || `${def.label} unavailable`,
-          detail: def.result?.detail,
-        });
-        continue;
-      }
-
-      const metrics = buildRoutePreviewMetrics(def.result.routes, trucksInScope, {
-        fleetTotalDurationMin: def.result.fleetTotalDurationMin,
-        fleetTotalDurationDisplay: def.result.fleetTotalDurationDisplay,
-      });
-      const routesWithComparison = enrichRouteMetricsWithComparison(
-        metrics.routes,
-        externalComparison,
-        def.variant
-      );
-
-      const proposal = await RouteOptimizerProposal.create({
-        comparisonId,
-        variant: def.variant,
-        date: dateStr,
-        truckIds,
-        status: 'pending',
-        optimizerMode: def.result.optimizerMode,
-        routes: def.result.routes,
-        externalSummary: def.result.externalSummary || {},
-        apiCallsUsed: def.result.apiCallsUsed ?? 0,
-        jobGroupIds: def.variant === 'custom' ? jobGroupIds : [],
-        createdBy,
-        expiresAt,
-      });
-
-      options.push({
-        previewId: proposal._id,
-        variant: def.variant,
-        label: def.label,
-        available: true,
-        optimizerMode: def.result.optimizerMode,
-        apiCallsUsed: def.result.apiCallsUsed ?? 0,
-        routes: routesWithComparison,
-        fleetTotalDurationMin: metrics.fleetTotalDurationMin,
-        fleetTotalDurationDisplay: metrics.fleetTotalDurationDisplay,
-        fleetTotalDistanceKm: metrics.fleetTotalDistanceKm,
-        summary: {
-          date: dateStr,
-          trucks_used: routesWithComparison.length,
-          ...(def.result.externalSummary && typeof def.result.externalSummary === 'object'
-            ? def.result.externalSummary
-            : {}),
-        },
-      });
-    }
-
-    const anyAvailable = options.some((o) => o.available);
-
-    return res.status(anyAvailable ? 200 : 502).json({
-      success: anyAvailable,
-      comparisonId,
+    return res.status(202).json({
+      success: true,
+      status: 'processing',
+      jobId: job.jobId,
       date: dateStr,
-      expiresAt: expiresAt.toISOString(),
-      compareMode,
-      comparison: externalComparison,
-      options,
+      message:
+        'Compare route previews started. Listen for socket event routeOptimizer:comparePreviewsDone or GET /external/compare-route-previews/jobs/:jobId',
+      callbackUrl,
     });
   } catch (error) {
     console.error('Route optimizer compare-route-previews error:', error);
@@ -2701,12 +2967,162 @@ async function compareRoutePreviews(req, res) {
       });
     }
     if (isOptimizerTransportFailure(error)) {
-      const { status, body } = responseFromOptimizerNetworkError(error, 'compare-route-previews');
+      const { status, body } = responseFromOptimizerNetworkError(
+        error,
+        'compare-route-previews'
+      );
       return res.status(status).json(body);
     }
     return res.status(500).json({
       message: 'Compare route previews failed',
       error: error.response?.data || error.message,
+    });
+  }
+}
+
+/**
+ * POST /api/route-optimizer/external/compare-route-previews/callback
+ * Fast ack; finalize proposals in background.
+ */
+async function compareRoutePreviewsCallback(req, res) {
+  try {
+    if (!assertComparePreviewsCallbackSecret(req)) {
+      return res.status(401).json({ message: 'Invalid callback secret' });
+    }
+
+    const jobId = String(req.body?.job_id || req.body?.jobId || '').trim();
+    if (!jobId) {
+      return res.status(400).json({ message: 'job_id is required' });
+    }
+
+    const existing = await RouteOptimizerJob.findOne({
+      jobId,
+      kind: 'compare_previews',
+    }).lean();
+    if (!existing) {
+      return res.status(404).json({ message: 'Job not found', jobId });
+    }
+
+    if (
+      existing.status === 'done' ||
+      existing.status === 'failed' ||
+      existing.status === 'applying'
+    ) {
+      return res.status(200).json({
+        success: true,
+        message:
+          existing.status === 'applying'
+            ? 'Job already applying'
+            : 'Job already finalized',
+        jobId,
+        status: existing.status,
+      });
+    }
+
+    const cbStatus = String(req.body?.status || 'done').toLowerCase();
+    const isFailure = cbStatus === 'failed' || cbStatus === 'error';
+
+    if (
+      !isFailure &&
+      !(
+        (req.body?.calculate_routes && req.body.calculate_routes.routes) ||
+        (req.body?.custom && req.body.custom.routes)
+      )
+    ) {
+      return res.status(400).json({
+        message:
+          'calculate_routes.routes and/or custom.routes required for success callback',
+        jobId,
+      });
+    }
+
+    const claimed = await claimComparePreviewsJob(jobId);
+    if (!claimed) {
+      const again = await RouteOptimizerJob.findOne({ jobId }).lean();
+      return res.status(200).json({
+        success: true,
+        message: 'Job already claimed or finalized',
+        jobId,
+        status: again?.status || 'unknown',
+      });
+    }
+
+    const payload = { ...req.body };
+    const failureMessage =
+      payload.error || payload.message || 'Python reported failure';
+
+    setImmediate(() => {
+      const run = isFailure
+        ? completeComparePreviewsFailure(claimed, failureMessage)
+        : completeComparePreviewsSuccess(claimed, payload);
+
+      run.catch(async (err) => {
+        console.error(
+          '[RouteOptimizer:comparePreviews] background finalize failed jobId=%s:',
+          jobId,
+          err.message
+        );
+        try {
+          const fresh = await RouteOptimizerJob.findOne({ jobId });
+          if (fresh && fresh.status === 'applying') {
+            await completeComparePreviewsFailure(fresh, err.message);
+          }
+        } catch (e) {
+          console.error(
+            '[RouteOptimizer:comparePreviews] mark failed after finalize error:',
+            e.message
+          );
+        }
+      });
+    });
+
+    return res.status(200).json({
+      success: true,
+      jobId,
+      status: 'applying',
+      message: 'Callback accepted; storing previews in background',
+    });
+  } catch (error) {
+    console.error('[RouteOptimizer:comparePreviews] callback error:', error);
+    return res.status(500).json({
+      message: 'Compare route previews callback failed',
+      error: error.message,
+    });
+  }
+}
+
+/**
+ * GET /api/route-optimizer/external/compare-route-previews/jobs/:jobId
+ */
+async function getCompareRoutePreviewsJob(req, res) {
+  try {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!jobId) {
+      return res.status(400).json({ message: 'jobId is required' });
+    }
+
+    const job = await RouteOptimizerJob.findOne({
+      jobId,
+      kind: 'compare_previews',
+    }).lean();
+    if (!job) {
+      return res.status(404).json({ message: 'Job not found', jobId });
+    }
+
+    return res.status(200).json({
+      success: true,
+      jobId: job.jobId,
+      status: job.status,
+      date: job.date,
+      error: job.error || null,
+      result: job.result || null,
+      createdAt: job.createdAt,
+      completedAt: job.completedAt,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      message: 'Failed to load compare route previews job',
+      error: error.message,
     });
   }
 }
@@ -2901,14 +3317,20 @@ async function resetAllVansForDate(req, res) {
       trucksCleared += 1;
     }
 
+    const truckIdClause = hasTruckSelection
+      ? { $in: effectiveTruckIds }
+      : { $ne: null, $nin: excludedTruckIds };
     const taskFilter = {
       date: { $gte: startOfDay, $lte: endOfDay },
-      truckId: hasTruckSelection
-        ? { $in: effectiveTruckIds }
-        : { $ne: null, $nin: excludedTruckIds },
+      $or: [
+        { truckId: truckIdClause },
+        ...(hasTruckSelection
+          ? [{ assistingTruckIds: { $in: effectiveTruckIds } }]
+          : [{ assistingTruckIds: { $exists: true, $ne: [] } }]),
+      ],
     };
 
-    const taskResult = await Task.updateMany(taskFilter, { $set: { truckId: null } });
+    const taskResult = await Task.updateMany(taskFilter, clearTaskAssignmentUpdate());
 
     const tippingFilters = [];
     if (clearedTippingIds.size) {
@@ -2958,8 +3380,14 @@ async function resetAllVansForDate(req, res) {
 module.exports = {
   calculateRoutesExternal,
   calculateRoutesExternalArea,
+  groupedRoutesCallback,
+  getGroupedRoutesJob,
   calculateRoutesExternalWithGroups,
   compareRoutePreviews,
+  compareRoutePreviewsCallback,
+  getCompareRoutePreviewsJob,
+  finalizeComparePreviewsFromExternalData,
+  finalizeComparePreviewsDualFallback,
   acceptRoutePreview,
   discardRoutePreview,
   recalculateTruckRoute,

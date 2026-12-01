@@ -451,6 +451,124 @@ async function getTruckCrewUserIdsForTaskDate(truckId, taskDate) {
   return [...ids];
 }
 
+const CREW_STAFF_SELECT = 'firstName lastName username';
+
+function collectionDateKey(date) {
+  if (!date) return null;
+  const parsed = new Date(date);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString().split('T')[0];
+}
+
+function staffPublic(user) {
+  if (!user) return null;
+  return {
+    _id: user._id,
+    username: user.username || '',
+    firstName: user.firstName || '',
+    lastName: user.lastName || '',
+  };
+}
+
+/**
+ * Driver and helper who were on the unit for the order's collection day.
+ * Source of truth is UnitAssignmentLogRange (same lookup as route management).
+ */
+async function loadDayCrewByTruckDate(pairs) {
+  const unique = new Map();
+  for (const pair of pairs) {
+    if (!pair.truckId || !pair.dateKey) continue;
+    unique.set(`${pair.truckId}:${pair.dateKey}`, pair);
+  }
+
+  const resolved = new Map();
+  await Promise.all(
+    [...unique.entries()].map(async ([key, { truckId, dateKey }]) => {
+      const assigned = await getAssignedForDayFromRanges(truckId, dateKey);
+      resolved.set(key, {
+        driverId: assigned?.driverId || null,
+        helperId: assigned?.helperId || null,
+      });
+    }),
+  );
+
+  const userIds = new Set();
+  for (const crew of resolved.values()) {
+    if (crew.driverId) userIds.add(String(crew.driverId));
+    if (crew.helperId) userIds.add(String(crew.helperId));
+  }
+
+  const users = userIds.size
+    ? await User.find({ _id: { $in: [...userIds] } }).select(CREW_STAFF_SELECT).lean()
+    : [];
+  const usersById = new Map(users.map((user) => [String(user._id), user]));
+
+  const named = new Map();
+  for (const [key, crew] of resolved) {
+    named.set(key, {
+      assignedDriver: staffPublic(crew.driverId ? usersById.get(String(crew.driverId)) : null),
+      assignedHelper: staffPublic(crew.helperId ? usersById.get(String(crew.helperId)) : null),
+    });
+  }
+  return named;
+}
+
+async function attachTruckAndDayCrew(tasks) {
+  const trucks = await Promise.all(
+    tasks.map((task) => (task.truckId ? Truck.findById(task.truckId).populate('vanId') : null)),
+  );
+
+  const assistIdLists = tasks.map((task) =>
+    Array.isArray(task.assistingTruckIds)
+      ? task.assistingTruckIds.map((id) => String(id)).filter(Boolean)
+      : [],
+  );
+  const allAssistIds = [...new Set(assistIdLists.flat())];
+  const assistTrucks = allAssistIds.length
+    ? await Truck.find({ _id: { $in: allAssistIds } }).populate('vanId')
+    : [];
+  const assistTruckById = new Map(
+    assistTrucks.map((t) => [String(t._id), t]),
+  );
+
+  const pairs = [];
+  for (const task of tasks) {
+    const dateKey = collectionDateKey(task.date);
+    if (task.truckId) pairs.push({ truckId: task.truckId, dateKey });
+    for (const aid of Array.isArray(task.assistingTruckIds) ? task.assistingTruckIds : []) {
+      if (aid) pairs.push({ truckId: aid, dateKey });
+    }
+  }
+  const crewByKey = await loadDayCrewByTruckDate(pairs);
+
+  return tasks.map((task, index) => {
+    const obj = typeof task.toObject === 'function' ? task.toObject() : { ...task };
+    const truck = trucks[index];
+    obj.truckName = truck ? truckDisplayName(truck) : obj.truckName || null;
+    const dateKey = collectionDateKey(task.date);
+    const primaryKey =
+      task.truckId && dateKey ? `${task.truckId}:${dateKey}` : null;
+    const crew = primaryKey ? crewByKey.get(primaryKey) : null;
+    obj.assignedDriver = crew?.assignedDriver || null;
+    obj.assignedHelper = crew?.assignedHelper || null;
+
+    const assistIds = assistIdLists[index];
+    obj.assistingTruckIds = assistIds;
+    obj.assistingUnits = assistIds.map((id) => {
+      const assistTruck = assistTruckById.get(String(id));
+      const assistCrew =
+        dateKey && id ? crewByKey.get(`${id}:${dateKey}`) : null;
+      return {
+        truckId: String(id),
+        truckName: assistTruck ? truckDisplayName(assistTruck) : null,
+        assignedDriver: assistCrew?.assignedDriver || null,
+        assignedHelper: assistCrew?.assignedHelper || null,
+      };
+    });
+    return obj;
+  });
+}
+
 async function notifyTruckCrewLinkedAdditionalTaskAccepted({
   parentTask,
   childTask,
@@ -620,6 +738,10 @@ async function createDirectLinkedAdditionalTaskFromItems({
     createdByUser,
   });
 
+  if (childTask.blockedCustomer === true) {
+    await syncCancelledVanAssignment(childTask);
+  }
+
   return { childTask };
 }
 
@@ -651,6 +773,7 @@ async function createPersistentPaymentLink({
 }
 
 const TASK_PRIORITIES = ['low', 'high', 'critical'];
+const REQUIRED_UNIT_COUNT_MAX = 10;
 const PAYMENT_LINK_REFRESH_COOLDOWN_MS = 5 * 1000;
 const PAYMENT_LINK_BASE_URL = process.env.PAYMENT_LINK_BASE_URL;
 
@@ -1166,6 +1289,34 @@ function normalizeTaskPriority(value) {
   if (s === '') return undefined;
   if (!TASK_PRIORITIES.includes(s)) return null;
   return s;
+}
+
+/**
+ * Normalize requiredUnitCount from body (requiredUnitCount | required_unit_count | requiredUnits).
+ * @returns {number|undefined|null} number if valid; undefined if omitted/empty; null if invalid
+ */
+function normalizeRequiredUnitCount(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string' && value.trim() === '') return undefined;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > REQUIRED_UNIT_COUNT_MAX) {
+    return null;
+  }
+  return n;
+}
+
+function pickRequiredUnitCountFromBody(body) {
+  if (!body || typeof body !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(body, 'requiredUnitCount')) {
+    return body.requiredUnitCount;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'required_unit_count')) {
+    return body.required_unit_count;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'requiredUnits')) {
+    return body.requiredUnits;
+  }
+  return undefined;
 }
 
 // Fonction auxiliaire pour traiter les événements de commande approuvés
@@ -2020,6 +2171,19 @@ const taskCtrl = {
         priorityToSet = pNorm;
       }
 
+      let requiredUnitCountToSet;
+      const rawRequiredUnitCount = pickRequiredUnitCountFromBody(req.body);
+      if (rawRequiredUnitCount !== undefined) {
+        const unitsNorm = normalizeRequiredUnitCount(rawRequiredUnitCount);
+        if (unitsNorm === null) {
+          return res.status(400).json({
+            message: `Invalid requiredUnitCount. Allowed: integer from 1 to ${REQUIRED_UNIT_COUNT_MAX}.`,
+            error: 'INVALID_REQUIRED_UNIT_COUNT',
+          });
+        }
+        if (unitsNorm !== undefined) requiredUnitCountToSet = unitsNorm;
+      }
+
       const resolvedLocation = await resolveTaskLocation({
         location,
         collectionAddress,
@@ -2069,6 +2233,9 @@ const taskCtrl = {
         taskDuration: taskDuration || undefined,
         spaceOfVan: taskVanSpacePercent,
         ...(priorityToSet ? { priority: priorityToSet } : {}),
+        ...(requiredUnitCountToSet !== undefined
+          ? { requiredUnitCount: requiredUnitCountToSet }
+          : {}),
         redflag: redflagBoolean,
         ...(redflagBoolean && redflagNoteTrimmed
           ? { redflagNote: redflagNoteTrimmed, redflagBy: req.user?._id, redflagAt: new Date() }
@@ -2361,9 +2528,10 @@ const taskCtrl = {
         return res.status(404).json({ message: 'Task not found' });
       }
       const vanLoadPercentage = await calculateVanLoadPercentage(task);
+      const [taskWithCrew] = await attachTruckAndDayCrew([task]);
       res.status(200).json({
         message: 'Task retrieved successfully',
-        task,
+        task: taskWithCrew,
         vanLoadPercentage,
       });
     } catch (error) {
@@ -2439,9 +2607,10 @@ const taskCtrl = {
         return res.status(404).json({ message: 'Task not found' });
       }
       const vanLoadPercentage = await calculateVanLoadPercentage(task);
+      const [taskWithCrew] = await attachTruckAndDayCrew([task]);
       res.status(200).json({
         message: 'Task retrieved successfully',
-        task,
+        task: taskWithCrew,
         vanLoadPercentage,
       });
     } catch (error) {
@@ -2482,16 +2651,7 @@ const taskCtrl = {
         select: 'code percentage discountType discountValue',
       });
 
-      const tasksWithTrucks = await Promise.all(
-        tasks.map(async (task) => {
-          if (task.truckId) {
-            const truck = await Truck.findById(task.truckId).populate('vanId');
-            task = task.toObject();
-            task.truckName = truck ? truckDisplayName(truck) : null;
-          }
-          return task;
-        }),
-      );
+      const tasksWithTrucks = await attachTruckAndDayCrew(tasks);
 
       res.status(200).json({
         message: 'All tasks retrieved successfully',
@@ -2517,16 +2677,7 @@ const taskCtrl = {
 
       const { data: tasks, meta } = await paginateBusinessCustomerTasks(req.query);
 
-      const tasksWithTrucks = await Promise.all(
-        tasks.map(async (task) => {
-          if (task.truckId) {
-            const truck = await Truck.findById(task.truckId).populate('vanId');
-            task = task.toObject();
-            task.truckName = truck ? truckDisplayName(truck) : null;
-          }
-          return task;
-        }),
-      );
+      const tasksWithTrucks = await attachTruckAndDayCrew(tasks);
 
       res.status(200).json({
         message: 'Business customer tasks retrieved successfully',
@@ -2752,7 +2903,7 @@ const taskCtrl = {
         },
       })
         .select(
-          'location date spaceOfVan taskStatus paymentStatus totalPrice available taskDuration firstName lastName priority _id items postcode',
+          'location date spaceOfVan taskStatus paymentStatus totalPrice available taskDuration firstName lastName priority requiredUnitCount truckId assistingTruckIds _id items postcode',
         )
         .populate('items.standardItemId', 'itemName')
         .sort({ createdAt: -1 })
@@ -2772,6 +2923,15 @@ const taskCtrl = {
           quantity: item?.quantity ?? 0,
         }));
 
+        const requiredUnitCount =
+          Number.isFinite(Number(t.requiredUnitCount)) && Number(t.requiredUnitCount) >= 1
+            ? Math.floor(Number(t.requiredUnitCount))
+            : 1;
+
+        const assistingTruckIds = Array.isArray(t.assistingTruckIds)
+          ? t.assistingTruckIds.map((id) => String(id))
+          : [];
+
         return {
           location: t.location,
           date: t.date,
@@ -2782,6 +2942,9 @@ const taskCtrl = {
           taskStatus: t.taskStatus,
           paymentStatus: t.paymentStatus,
           priority: t.priority,
+          requiredUnitCount,
+          truckId: t.truckId ? String(t.truckId) : null,
+          assistingTruckIds,
           postcode: t.postcode,
           _id: t._id,
           name: name || null,
@@ -2820,8 +2983,9 @@ const taskCtrl = {
       // Extract taskDate from the task's `date` field
       const taskDate = task.date.toISOString().split('T')[0]; // Format: 'YYYY-MM-DD'
 
-      // Update the task with the truck ID
+      // Manual assign = primary only; clear any previous escorts
       task.truckId = truck._id;
+      task.assistingTruckIds = [];
       await task.save();
 
       // Ensure `tasks` exists for the truck
@@ -2924,41 +3088,51 @@ const taskCtrl = {
       }
 
       const taskDate = task.date.toISOString().split('T')[0]; // Extract the task date
+      const assistIds = Array.isArray(task.assistingTruckIds)
+        ? task.assistingTruckIds.map((id) => String(id))
+        : [];
 
-      // Clear truckId on the task first
-      await Task.findByIdAndUpdate(taskId, { $unset: { truckId: 1 } });
+      // Clear primary + assist ownership
+      await Task.findByIdAndUpdate(taskId, {
+        $unset: { truckId: 1 },
+        $set: { assistingTruckIds: [] },
+      });
 
-      // Convert `truck.tasks` (Map) to a plain object for manipulation
-      const tasksByDate =
-        truck.tasks instanceof Map
-          ? Object.fromEntries(truck.tasks)
-          : truck.tasks;
+      const removeTaskFromTruckSchedule = async (truckDoc) => {
+        if (!truckDoc) return;
+        const tasksByDate =
+          truckDoc.tasks instanceof Map
+            ? Object.fromEntries(truckDoc.tasks)
+            : truckDoc.tasks || {};
+        const taskIdStr = task._id.toString();
+        let changed = false;
+        for (const dateKey of Object.keys(tasksByDate)) {
+          const entries = tasksByDate[dateKey];
+          if (!Array.isArray(entries)) continue;
+          const filtered = entries.filter((entry) => {
+            if (entry && typeof entry === 'object' && entry.taskId) {
+              return String(entry.taskId) !== taskIdStr;
+            }
+            return String(entry) !== taskIdStr;
+          });
+          if (filtered.length === entries.length) continue;
+          changed = true;
+          if (filtered.length === 0) delete tasksByDate[dateKey];
+          else tasksByDate[dateKey] = filtered;
+        }
+        if (!changed) return;
+        truckDoc.tasks = new Map(Object.entries(tasksByDate));
+        truckDoc.markModified('tasks');
+        await truckDoc.save();
+      };
 
-      // Remove task from truck schedule (entries may be strings or { taskId, type, order })
-      const taskIdStr = task._id.toString();
-      for (const dateKey of Object.keys(tasksByDate)) {
-        const entries = tasksByDate[dateKey];
-        if (!Array.isArray(entries)) continue;
-
-        const filtered = entries.filter((entry) => {
-          if (entry && typeof entry === 'object' && entry.taskId) {
-            return String(entry.taskId) !== taskIdStr;
-          }
-          return String(entry) !== taskIdStr;
-        });
-
-        if (filtered.length === entries.length) continue;
-
-        if (filtered.length === 0) {
-          delete tasksByDate[dateKey];
-        } else {
-          tasksByDate[dateKey] = filtered;
+      await removeTaskFromTruckSchedule(truck);
+      if (assistIds.length) {
+        const assistTrucks = await Truck.find({ _id: { $in: assistIds } });
+        for (const assistTruck of assistTrucks) {
+          await removeTaskFromTruckSchedule(assistTruck);
         }
       }
-
-      truck.tasks = new Map(Object.entries(tasksByDate));
-      truck.markModified('tasks');
-      await truck.save();
 
       // Update daily sheets for the driver
       try {
@@ -2981,7 +3155,10 @@ const taskCtrl = {
       }
 
       // Guard: PUT /tasks/order re-assigns truckId for every task still in its list
-      await Task.updateOne({ _id: task._id }, { $unset: { truckId: 1 } });
+      await Task.updateOne(
+        { _id: task._id },
+        { $unset: { truckId: 1 }, $set: { assistingTruckIds: [] } }
+      );
 
       // Create a log of the truck de-assignment
       if (req.user) {
@@ -3193,7 +3370,17 @@ const taskCtrl = {
         assignmentUpdates.push(
           Task.updateMany(
             { _id: { $in: removedFromSchedule }, truckId: truckObjectId },
-            { $unset: { truckId: 1 } },
+            { $unset: { truckId: 1 }, $set: { assistingTruckIds: [] } },
+          ),
+        );
+        // Escort trucks: drop this truck from assistingTruckIds only
+        assignmentUpdates.push(
+          Task.updateMany(
+            {
+              _id: { $in: removedFromSchedule },
+              assistingTruckIds: truckObjectId,
+            },
+            { $pull: { assistingTruckIds: truckObjectId } },
           ),
         );
       }
@@ -4099,6 +4286,29 @@ const taskCtrl = {
             });
           }
           updates.priority = pNorm;
+        }
+      }
+
+      // Accept requiredUnitCount / required_unit_count / requiredUnits like priority input
+      const hasRequiredUnitCount =
+        Object.prototype.hasOwnProperty.call(updates, 'requiredUnitCount') ||
+        Object.prototype.hasOwnProperty.call(updates, 'required_unit_count') ||
+        Object.prototype.hasOwnProperty.call(updates, 'requiredUnits');
+      if (hasRequiredUnitCount) {
+        const rawUnits = pickRequiredUnitCountFromBody(updates);
+        delete updates.required_unit_count;
+        delete updates.requiredUnits;
+        if (rawUnits === '' || rawUnits === null) {
+          delete updates.requiredUnitCount;
+        } else {
+          const unitsNorm = normalizeRequiredUnitCount(rawUnits);
+          if (unitsNorm === null || unitsNorm === undefined) {
+            return res.status(400).json({
+              message: `Invalid requiredUnitCount. Allowed: integer from 1 to ${REQUIRED_UNIT_COUNT_MAX}.`,
+              error: 'INVALID_REQUIRED_UNIT_COUNT',
+            });
+          }
+          updates.requiredUnitCount = unitsNorm;
         }
       }
 

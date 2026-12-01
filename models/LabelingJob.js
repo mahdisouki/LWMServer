@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { Schema } = mongoose;
+const { LOAD_SIZES, applyCanonicalLoadNames } = require('../config/loadClasses');
 
 const boxSchema = new Schema(
   {
@@ -52,19 +53,19 @@ const labelingJobSchema = new Schema(
     },
     loadSize: {
       type: String,
-      enum: ['1/4 Load', '1/2 Load', '3/4 Load', 'Full Load', null],
+      enum: [...LOAD_SIZES, null],
       default: null,
       index: true,
     },
     category: {
       type: String,
-      enum: ['item', 'load', null],
+      enum: ['item', 'load', 'mixed', null],
       default: null,
       index: true,
     },
     status: {
       type: String,
-      enum: ['pending', 'predicted', 'labeled', 'skipped'],
+      enum: ['pending', 'predicted', 'labeled', 'skipped', 'deleted'],
       default: 'pending',
       index: true,
     },
@@ -72,10 +73,30 @@ const labelingJobSchema = new Schema(
     predictedAt: { type: Date, default: null },
     labeledAt: { type: Date, default: null },
     skippedAt: { type: Date, default: null },
+    deletedAt: { type: Date, default: null },
     labeledBy: {
       type: Schema.Types.ObjectId,
       ref: 'User',
       default: null,
+    },
+    // One load-size label per labeler. The photo stays unlabeled until 75% match.
+    loadLabels: {
+      type: [
+        new Schema(
+          {
+            userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+            loadSize: {
+              type: String,
+              enum: LOAD_SIZES,
+              required: true,
+            },
+            boxes: { type: [boxSchema], default: [] },
+            labeledAt: { type: Date, default: Date.now },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
     },
   },
   { timestamps: true }
@@ -83,6 +104,10 @@ const labelingJobSchema = new Schema(
 
 labelingJobSchema.index({ imageUrl: 1 }, { unique: true });
 labelingJobSchema.index({ status: 1, createdAt: -1 });
+
+labelingJobSchema.pre('validate', function rewriteLegacyFullLoad() {
+  applyCanonicalLoadNames(this);
+});
 
 const LabelingJob = mongoose.model('LabelingJob', labelingJobSchema);
 module.exports = LabelingJob;

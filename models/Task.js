@@ -90,6 +90,8 @@ const taskSchema = new Schema(
     orderNumber: { type: String, unique: true },
     // clientId: { type: Schema.Types.ObjectId, ref: "Client", required: false },
     truckId: { type: Schema.Types.ObjectId, ref: "Truck", required: false },
+    /** Extra units for meet-only multi-unit jobs (primary stays in truckId). */
+    assistingTruckIds: [{ type: Schema.Types.ObjectId, ref: "Truck" }],
     firstName: { type: String, required: true },
     billingAddress: { type: String },
     collectionAddress: { type: String },
@@ -279,6 +281,12 @@ const taskSchema = new Schema(
       type: String,
       enum: ['low', 'high', 'critical'],
       default: 'low',
+    },
+    /** How many units must meet at this job (1 = normal; 2+ = meet-only multi-unit). */
+    requiredUnitCount: {
+      type: Number,
+      default: 1,
+      min: 1,
     },
     redflag: { type: Boolean, default: false },
     redflagNote: { type: String },
