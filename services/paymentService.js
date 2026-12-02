@@ -4,7 +4,6 @@ const Task = require('../models/Task');
 const Stripe = require('stripe');
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY); // Pass the API key here
 const { usesAdminPricing } = require('../utils/orderPricingMode');
-const { baseUnitPriceForOrderLine, positionFeeForOrderLine } = require('../utils/orderLinePrice');
 
 const VAT_RATE = 0.2; // VAT rate (20%)
 const MINIMUM_PRICE = 45; // Minimum price including VAT (£37.5 + £7.5 VAT)
@@ -54,8 +53,15 @@ async function calculateTotalPrice(taskId) {
 
         if (item.standardItemId) {
             // Calculate base item price and position fee separately
-            const baseItemPrice = baseUnitPriceForOrderLine(item, item.standardItemId, task);
-            const positionFee = positionFeeForOrderLine(item, item.standardItemId);
+            const baseItemPrice = item.standardItemId.price;
+            let positionFee = 0;
+
+            // Calculate position fee (multiplied by quantity)
+            if (item.Objectsposition === 'InsideWithDismantling') {
+                positionFee = item.standardItemId.insideWithDismantlingPrice || 0;
+            } else if (item.Objectsposition === 'Inside') {
+                positionFee = item.standardItemId.insidePrice || 0;
+            }
             // Outside position has no additional fee
 
             // Total price: (baseItemPrice * quantity) + (positionFee * quantity)
@@ -119,8 +125,15 @@ const calculateTotalPriceUpdate = async (taskId) => {
             const standardItem = await StandardItem.findById(item.standardItemId);
             if (standardItem) {
                 // Calculate base item price and position fee separately
-                const baseItemPrice = baseUnitPriceForOrderLine(item, standardItem, task);
-                const positionFee = positionFeeForOrderLine(item, standardItem);
+                const baseItemPrice = standardItem.price;
+                let positionFee = 0;
+
+                // Calculate position fee (multiplied by quantity)
+                if (item.Objectsposition === 'InsideWithDismantling') {
+                    positionFee = standardItem.insideWithDismantlingPrice || 0;
+                } else if (item.Objectsposition === 'Inside') {
+                    positionFee = standardItem.insidePrice || 0;
+                }
                 // Outside position has no additional fee
 
                 // Total price: (baseItemPrice * quantity) + (positionFee * quantity)

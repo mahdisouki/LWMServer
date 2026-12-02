@@ -10,7 +10,6 @@ const Task = require('../models/Task');
 const StandardItem = require('../models/StandardItem');
 const { cancelScheduledPaymentLinkRetry } = require('./failedPaymentLinkService');
 const { usesAdminPricing, usesPublicAutomaticPricing, isBasketPercentageDiscount } = require('../utils/orderPricingMode');
-const { baseUnitPriceForOrderLine, positionFeeForOrderLine } = require('../utils/orderLinePrice');
 const {
   addStagingToSubject,
   addStagingBanner,
@@ -302,7 +301,7 @@ module.exports = {
     task.items.forEach((item) => {
       // For custom items, use item.price; for standard items, use standardItemId.price
       const itemPrice = item.standardItemId
-        ? (baseUnitPriceForOrderLine(item, item.standardItemId, task) * item.quantity || 0)
+        ? (item.standardItemId.price * item.quantity || 0)
         : (item.price * item.quantity || 0);
 
       const positionPricePerUnit =
@@ -325,7 +324,7 @@ module.exports = {
         finalItemTotal = (customPrice * item.quantity) + positionPrice;
         // Calculate discount: (originalPrice - customPrice) * quantity
         const originalItemPrice = item.standardItemId
-          ? Number(baseUnitPriceForOrderLine(item, item.standardItemId, task))
+          ? Number(item.standardItemId.price)
           : Number(item.price);
         itemDiscountTotal += (originalItemPrice - customPrice) * item.quantity;
       }
@@ -450,7 +449,7 @@ module.exports = {
       .map((item) => {
         // For custom items, use item.price; for standard items, use standardItemId.price
         const itemPrice = item.standardItemId
-          ? (baseUnitPriceForOrderLine(item, item.standardItemId, task) * item.quantity || 0)
+          ? (item.standardItemId.price * item.quantity || 0)
           : (item.price * item.quantity || 0);
 
         const positionPricePerUnit =
@@ -478,7 +477,7 @@ module.exports = {
 
         // Get the correct price for display
         const displayPrice = item.standardItemId
-          ? (baseUnitPriceForOrderLine(item, item.standardItemId, task) || 0)
+          ? (item.standardItemId.price || 0)
           : (item.price || 0);
 
         if (showDiscountColumn) {
@@ -1095,7 +1094,7 @@ module.exports = {
     // Calculate subtotal from items (before discounts)
     task.items.forEach((item) => {
       const itemPrice = item.standardItemId
-        ? (baseUnitPriceForOrderLine(item, item.standardItemId, task) * item.quantity || 0)
+        ? (item.standardItemId.price * item.quantity || 0)
         : (item.price * item.quantity || 0);
 
       const positionPricePerUnit =
@@ -1111,7 +1110,7 @@ module.exports = {
       if (task.hasDiscount && task.discountType === "perItem" && item.customPrice) {
         const customPrice = Number(item.customPrice);
         const originalItemPrice = item.standardItemId
-          ? Number(baseUnitPriceForOrderLine(item, item.standardItemId, task))
+          ? Number(item.standardItemId.price)
           : Number(item.price);
         itemDiscountTotal += (originalItemPrice - customPrice) * item.quantity;
       }
@@ -1330,7 +1329,7 @@ module.exports = {
       task.items.forEach((item) => {
         // For custom items, use item.price; for standard items, use standardItemId.price
         const itemPrice = item.standardItemId
-          ? (baseUnitPriceForOrderLine(item, item.standardItemId, task) * item.quantity || 0)
+          ? (item.standardItemId.price * item.quantity || 0)
           : (item.price * item.quantity || 0);
 
         const positionPricePerUnit =
@@ -1348,7 +1347,7 @@ module.exports = {
           const customPrice = Number(item.customPrice);
           // Calculate discount: (originalPrice - customPrice) * quantity
           const originalItemPrice = item.standardItemId
-            ? Number(baseUnitPriceForOrderLine(item, item.standardItemId, task))
+            ? Number(item.standardItemId.price)
             : Number(item.price);
           itemDiscountTotal += (originalItemPrice - customPrice) * item.quantity;
         }

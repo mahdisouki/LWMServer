@@ -1,7 +1,6 @@
 const nodemailer = require('nodemailer');
 const { addStagingToSubject, addStagingBanner } = require('./emailHelpers');
 const { usesAdminPricing, usesPublicAutomaticPricing, isBasketPercentageDiscount } = require('./orderPricingMode');
-const { baseUnitPriceForOrderLine, positionFeeForOrderLine } = require('./orderLinePrice');
 
 const VAT_RATE = 0.2; // 20% VAT
 
@@ -24,12 +23,15 @@ const sendPaymentEmail = async ({ customerEmail, taskId, stripeLink, paypalLink,
     taskDetails.items.forEach((item) => {
       // For custom items, use item.price; for standard items, use standardItemId.price
       const itemPrice = item.standardItemId
-        ? (baseUnitPriceForOrderLine(item, item.standardItemId, taskDetails) * item.quantity || 0)
+        ? (item.standardItemId.price * item.quantity || 0)
         : (item.price * item.quantity || 0);
 
-      const positionPricePerUnit = item.standardItemId
-        ? positionFeeForOrderLine(item, item.standardItemId)
-        : 0;
+      const positionPricePerUnit =
+        item.Objectsposition === 'InsideWithDismantling'
+          ? (item.standardItemId?.insideWithDismantlingPrice || 0)
+          : item.Objectsposition === 'Inside'
+            ? (item.standardItemId?.insidePrice || 0)
+            : 0;
 
       const positionPrice = positionPricePerUnit * (item.quantity || 1);
       const itemSubtotal = itemPrice + positionPrice;
@@ -80,7 +82,8 @@ const sendPaymentEmail = async ({ customerEmail, taskId, stripeLink, paypalLink,
         // For standard items, get original price from standardItemId.price
         // For custom items, get original price from taskItem.price
         if (taskItem.standardItemId) {
-          originalPrice = baseUnitPriceForOrderLine(taskItem, taskItem.standardItemId, taskDetails);
+          // Standard item - get original price from standard item
+          originalPrice = parseFloat(taskItem.standardItemId.price);
         } else {
           // Custom item - get original price from taskItem.price
           originalPrice = parseFloat(taskItem.price);
@@ -149,7 +152,7 @@ const sendPaymentEmail = async ({ customerEmail, taskId, stripeLink, paypalLink,
     taskDetails.items.forEach((item) => {
       if (item.customPrice) {
         const originalItemPrice = item.standardItemId
-          ? baseUnitPriceForOrderLine(item, item.standardItemId, taskDetails)
+          ? Number(item.standardItemId.price)
           : Number(item.price);
         const customPrice = Number(item.customPrice);
         const quantity = Number(item.quantity) || 1;

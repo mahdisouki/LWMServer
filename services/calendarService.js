@@ -1,7 +1,6 @@
 const axios = require('axios');
 const { getAccessToken } = require('./calendarAuthHelper');
 const StandardItem = require('../models/StandardItem');
-const { baseUnitPriceForOrderLine } = require('../utils/orderLinePrice');
 
 const CALENDAR_API_BASE = 'https://www.googleapis.com/calendar/v3';
 
@@ -183,9 +182,7 @@ async function buildEventDescription(task) {
         itemName = 'Item';
       }
 
-      const price = item.standardItemId
-        ? baseUnitPriceForOrderLine(item, item.standardItemId, task)
-        : (item.customPrice || item.price || 0);
+      const price = item.standardItemId?.price || item.customPrice || 0;
       lines.push(`  ${index + 1}. ${itemName} x${item.quantity || 1} - £${price.toFixed(2)}`);
     }
   }

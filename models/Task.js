@@ -113,8 +113,6 @@ const taskSchema = new Schema(
         },
         quantity: { type: Number, default: 0 },
         price: { type: Number },
-        /** Inside / dismantling fee copied onto the line when the order is created. */
-        positionFee: { type: Number, required: false },
         spaceOfVan: { type: Number, required: false },
         timespentOutside: { type: Number, required: false },
         timespentInside: { type: Number, required: false },
