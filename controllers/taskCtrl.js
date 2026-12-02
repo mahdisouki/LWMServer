@@ -738,9 +738,7 @@ async function createDirectLinkedAdditionalTaskFromItems({
     createdByUser,
   });
 
-  if (childTask.blockedCustomer === true) {
-    await syncCancelledVanAssignment(childTask);
-  }
+  await syncCancelledVanAssignment(childTask);
 
   return { childTask };
 }
@@ -2330,7 +2328,6 @@ const taskCtrl = {
         }
         throw saveError;
       }
-      await syncCancelledVanAssignment(savedTask);
       if (claimedHoldId) {
         await bookingOffer.attachTask(claimedHoldId, savedTask._id);
       }
@@ -2498,6 +2495,8 @@ const taskCtrl = {
           console.error('Error sending blocked-customer notification:', notificationError);
         }
       }
+
+      await syncCancelledVanAssignment(savedTask);
 
       res.status(201).json({
         message: 'Task created successfully',

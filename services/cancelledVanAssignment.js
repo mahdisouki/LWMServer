@@ -226,14 +226,17 @@ async function syncCancelledVanAssignment(task) {
         await refreshDailySheets(dateKey);
       }
 
+      const cancelledId = cancelledVanTruckId();
       if (!isCancelledVan(previousTruckId)) {
-        await setTaskTruck(task._id, cancelledVanTruckId());
+        await setTaskTruck(task._id, cancelledId);
       }
+      task.truckId = cancelledId;
       return;
     }
 
     await removeFromCancelledVan(task._id);
     await setTaskTruck(task._id, null);
+    task.truckId = null;
   } catch (error) {
     console.error('[CancelledVan] Failed to sync order', taskId, error);
   } finally {
