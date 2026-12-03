@@ -6400,6 +6400,7 @@ const taskCtrl = {
           task.paidAmount.status = 'Paid';
           task.remainingAmount.status = 'Paid';
           task.paymentStatus = 'Paid';
+          if (paymentAmountType === 'remaining') task.paymentMethod = 'payment_link';
           // ❌ NE PAS modifier taskStatus - il reste inchangé
         }
 
@@ -6930,6 +6931,7 @@ const taskCtrl = {
             task.remainingAmount.status = 'Paid';
             task.remainingAmount.method = task.remainingAmount.method || 'online';
             task.paymentStatus = 'Paid';
+            task.paymentMethod = 'payment_link';
             // If paidAmount wasn't set before, set it to 0
             if (!task.paidAmount.amount) {
               task.paidAmount.amount = 0;
@@ -7149,6 +7151,7 @@ const taskCtrl = {
             task.remainingAmount.status = 'Paid';
             task.remainingAmount.method = task.remainingAmount.method || 'online';
             task.paymentStatus = 'Paid';
+            task.paymentMethod = 'payment_link';
             // If paidAmount wasn't set before, set it to 0
             if (!task.paidAmount.amount) {
               task.paidAmount.amount = 0;
