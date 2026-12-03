@@ -1,6 +1,7 @@
 const nodemailer = require('nodemailer');
 const { addStagingToSubject, addStagingBanner } = require('./emailHelpers');
 const { createCountdownTimer } = require('./countdownMail');
+const { storedLineTotal } = require('./orderLinePrice');
 
 const sendRetargetingEmail = async ({
     customerEmail,
@@ -120,7 +121,7 @@ const sendRetargetingEmail = async ({
     // Recalculate correct total from items (item.price already includes quantity)
     const MINIMUM_TOTAL = 45;
     const calculatedOriginalTotal = items.reduce((sum, item) => {
-        const price = item.price || item.standardItemId?.price || 0;
+        const price = storedLineTotal(item) || item.standardItemId?.price || 0;
         return sum + price;
     }, 0);
 
@@ -147,7 +148,7 @@ const sendRetargetingEmail = async ({
         const itemName = item.standardItemId?.itemName || item.object || 'Item';
         const position = item.Objectsposition || 'Outside the property';
         const quantity = item.quantity || 1;
-        const price = item.price || item.standardItemId?.price || 0;
+        const price = storedLineTotal(item) || item.standardItemId?.price || 0;
         const totalItemPrice = (price * quantity).toFixed(2);
         const itemImage = item.standardItemId?.image || 'https://placehold.co/40x40/f5f5f5/333?text=' + encodeURIComponent(itemName.charAt(0));
 

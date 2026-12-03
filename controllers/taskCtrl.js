@@ -25,6 +25,13 @@ const { resolveClickIdsForNewTask, findMatchingTawkLead } = require('../services
 const { applyContactClickIdsToTask } = require('../services/contactAttributionService');
 const { applyMailtoClickIdsToTask, findMatchingMailtoLead } = require('../services/mailtoAttributionService');
 const { usesAdminPricing, usesPublicAutomaticPricing, isBasketPercentageDiscount } = require('../utils/orderPricingMode');
+const {
+  catalogLinePrices,
+  storedLineTotal,
+  unitPriceForLine,
+  positionFeeForLine,
+  applyLinePricesForUpdate,
+} = require('../utils/orderLinePrice');
 const { getRealIP } = require('../middlewares/rateLimiter');
 const bookingOffer = require('../services/bookingOffer');
 const { syncCancelledVanAssignment } = require('../services/cancelledVanAssignment');
@@ -282,7 +289,6 @@ async function normalizeLinkedAdditionalTaskItems(rawItems) {
       ? item.Objectsposition
       : 'Outside';
 
-    let unitPrice = null;
     let normalizedItem = {
       quantity: normalizedQuantity,
       Objectsposition,
@@ -294,37 +300,26 @@ async function normalizeLinkedAdditionalTaskItems(rawItems) {
         normalizedItem.object = String(item.object).trim();
       }
 
+      const standardItem = await StandardItem.findById(item.standardItemId)
+        .select('price insidePrice insideWithDismantlingPrice')
+        .lean();
+      if (!standardItem) {
+        throw new Error(`Standard item not found: ${item.standardItemId}`);
+      }
+      const linePrices = catalogLinePrices(standardItem);
+      normalizedItem.price = linePrices.price;
+      normalizedItem.positionFeeInside = linePrices.positionFeeInside;
+      normalizedItem.positionFeeDismantling = linePrices.positionFeeDismantling;
+
       const customPrice = Number(item.customPrice);
-      const explicitPrice = Number(item.price);
       if (Number.isFinite(customPrice) && customPrice >= 0) {
         normalizedItem.customPrice = customPrice;
-        unitPrice = customPrice;
-      } else if (Number.isFinite(explicitPrice) && explicitPrice >= 0) {
-        normalizedItem.price = explicitPrice;
-        unitPrice = explicitPrice;
-      } else {
-        const standardItem = await StandardItem.findById(item.standardItemId)
-          .select('price insidePrice insideWithDismantlingPrice')
-          .lean();
-        if (!standardItem) {
-          throw new Error(`Standard item not found: ${item.standardItemId}`);
-        }
-
-        const basePrice = Number(standardItem.price) || 0;
-        let positionFee = 0;
-        if (Objectsposition === 'Inside') {
-          positionFee = Number(standardItem.insidePrice) || 0;
-        } else if (Objectsposition === 'InsideWithDismantling') {
-          positionFee = Number(standardItem.insideWithDismantlingPrice) || 0;
-        }
-        unitPrice = basePrice + positionFee;
-        normalizedItem.price = unitPrice;
       }
     } else {
       const normalizedObject = String(item.object || '').trim();
       const customPrice = Number(item.customPrice);
       const explicitPrice = Number(item.price);
-      unitPrice = Number.isFinite(customPrice) ? customPrice : explicitPrice;
+      const unitPrice = Number.isFinite(customPrice) ? customPrice : explicitPrice;
 
       if (!normalizedObject) {
         throw new Error('Custom item object is required');
@@ -658,6 +653,8 @@ async function createDirectLinkedAdditionalTaskFromItems({
       quantity: item.quantity || 1,
       Objectsposition: item.Objectsposition || 'Outside',
       price: item.price,
+      positionFeeInside: item.positionFeeInside,
+      positionFeeDismantling: item.positionFeeDismantling,
       customPrice: item.customPrice,
     }));
   const pricingObjects = normalizedItems
@@ -1016,13 +1013,9 @@ function buildPaymentEmailBreakdownFromTask(task) {
     let positionFee = 0;
 
     if (item.standardItemId) {
-      itemPrice = Number(item.standardItemId.price);
+      itemPrice = unitPriceForLine(item, item.standardItemId);
       itemDescription = item.standardItemId.itemName;
-      if (item.Objectsposition === 'InsideWithDismantling') {
-        positionFee = Number(item.standardItemId.insideWithDismantlingPrice);
-      } else if (item.Objectsposition === 'Inside') {
-        positionFee = Number(item.standardItemId.insidePrice);
-      }
+      positionFee = positionFeeForLine(item, item.standardItemId);
     } else if (item.object) {
       itemPrice = Number(item.price);
       itemDescription = item.object;
@@ -1416,26 +1409,8 @@ async function calculateTotalPrice({
       const quantity = Number(item.quantity) || 1;
 
       // Calculate base item price (without position fees) multiplied by quantity
-      let baseItemPrice = 0;
-      let positionFee = 0;
-
-      if (item.price && !isNaN(Number(item.price))) {
-        // If item has a custom price, we need to extract the base price
-        // For now, we'll use the base price from StandardItem and add position fee separately
-        baseItemPrice = Number(standardItem.price); // Use base price from StandardItem
-      } else {
-        // Use base price from StandardItem
-        baseItemPrice = Number(standardItem.price);
-      }
-
-      // Calculate position fee (multiplied by quantity)
-      if (item.Objectsposition === 'InsideWithDismantling') {
-        positionFee = Number(standardItem.insideWithDismantlingPrice);
-      } else if (item.Objectsposition === 'Inside') {
-        positionFee = Number(standardItem.insidePrice);
-      } else {
-        positionFee = 0; // Outside position has no additional fee
-      }
+      const baseItemPrice = unitPriceForLine(item, standardItem);
+      const positionFee = positionFeeForLine(item, standardItem);
 
       console.log('=== CALCULATE TOTAL PRICE DEBUG ===');
       console.log('Item:', item);
@@ -1457,17 +1432,7 @@ async function calculateTotalPrice({
         typeof item.customPrice !== 'undefined' &&
         !isNaN(Number(item.customPrice))
       ) {
-        // For custom prices, we still need to add position fees if they're not already included
-        let customPrice = Number(item.customPrice);
-        let positionFee = 0;
-
-        // Add position fee if the custom price doesn't already include it
-        if (item.Objectsposition === 'InsideWithDismantling') {
-          positionFee = Number(standardItem.insideWithDismantlingPrice);
-        } else if (item.Objectsposition === 'Inside') {
-          positionFee = Number(standardItem.insidePrice);
-        }
-
+        const customPrice = Number(item.customPrice);
         finalItemTotal = (customPrice * quantity) + (positionFee * quantity);
       }
 
@@ -1957,17 +1922,21 @@ const taskCtrl = {
       for (const item of orderItems) {
         if (!item.standardItemId) continue;
         const standardItem = await StandardItem.findById(item.standardItemId);
-        if (!standardItem) continue;
+        if (!standardItem) {
+          return res.status(400).json({
+            message: `Standard item not found: ${item.standardItemId}`,
+            error: 'STANDARD_ITEM_NOT_FOUND',
+          });
+        }
+
+        const linePrices = catalogLinePrices(standardItem);
+        item.price = linePrices.price;
+        item.positionFeeInside = linePrices.positionFeeInside;
+        item.positionFeeDismantling = linePrices.positionFeeDismantling;
 
         const quantity = Number(item.quantity) || 1;
-        let baseItemPrice = Number(standardItem.price);
-        let positionFee = 0;
-
-        if (item.Objectsposition === 'InsideWithDismantling') {
-          positionFee = Number(standardItem.insideWithDismantlingPrice);
-        } else if (item.Objectsposition === 'Inside') {
-          positionFee = Number(standardItem.insidePrice);
-        }
+        const baseItemPrice = item.price;
+        const positionFee = positionFeeForLine(item, standardItem);
 
         const itemSubtotal = (baseItemPrice * quantity) + (positionFee * quantity);
         preliminarySubtotal += itemSubtotal;
@@ -2107,6 +2076,12 @@ const taskCtrl = {
                 : undefined,
             object: item.object || undefined,
             price: item.price !== undefined ? Number(item.price) : undefined,
+            positionFeeInside:
+              item.positionFeeInside !== undefined ? Number(item.positionFeeInside) : undefined,
+            positionFeeDismantling:
+              item.positionFeeDismantling !== undefined
+                ? Number(item.positionFeeDismantling)
+                : undefined,
           })),
         );
       }
@@ -3622,12 +3597,8 @@ const taskCtrl = {
           const quantity = Number(item.quantity) || 1;
 
           if (item.standardItemId) {
-            itemPrice = Number(item.standardItemId.price);
-            if (item.Objectsposition === 'InsideWithDismantling') {
-              positionFee = Number(item.standardItemId.insideWithDismantlingPrice);
-            } else if (item.Objectsposition === 'Inside') {
-              positionFee = Number(item.standardItemId.insidePrice);
-            }
+            itemPrice = unitPriceForLine(item, item.standardItemId);
+            positionFee = positionFeeForLine(item, item.standardItemId);
             preliminarySubtotal += (itemPrice * quantity) + (positionFee * quantity);
           } else if (item.object && item.price) {
             preliminarySubtotal += Number(item.price) * quantity;
@@ -3962,6 +3933,19 @@ const taskCtrl = {
         // Clean up helper field - objects array is merged into items, so remove it
         delete updates.objects;
 
+        try {
+          await applyLinePricesForUpdate(
+            updates.items,
+            oldTask.items,
+            (standardItemId) => StandardItem.findById(standardItemId),
+          );
+        } catch (priceError) {
+          return res.status(400).json({
+            message: priceError.message || 'Failed to resolve item prices',
+            error: 'STANDARD_ITEM_NOT_FOUND',
+          });
+        }
+
         console.log('Final items to save:', JSON.stringify(updates.items, null, 2));
 
         // Calculate and save van space % from items (same logic as createTask)
@@ -4023,16 +4007,9 @@ const taskCtrl = {
           console.log('Item customPrice:', item.customPrice, 'Type:', typeof item.customPrice);
 
           if (item.standardItemId) {
-            // Base item price (outside position)
-            itemPrice = Number(item.standardItemId.price);
+            itemPrice = unitPriceForLine(item, item.standardItemId);
+            positionFee = positionFeeForLine(item, item.standardItemId);
             console.log('Standard item base price:', itemPrice);
-
-            // Position fee (multiplied by quantity)
-            if (item.Objectsposition === 'InsideWithDismantling') {
-              positionFee = Number(item.standardItemId.insideWithDismantlingPrice);
-            } else if (item.Objectsposition === 'Inside') {
-              positionFee = Number(item.standardItemId.insidePrice);
-            }
             console.log('Position fee:', positionFee);
           } else if (item.price) {
             // Custom items use their own price
@@ -4974,28 +4951,8 @@ const taskCtrl = {
         .map((item) => {
           const itemQuantity = item.quantity || 1;
 
-          // Calculate base item price (without position fees) multiplied by quantity
-          let baseItemPrice = 0;
-          let positionFee = 0;
-
-          if (item.price && !isNaN(Number(item.price))) {
-            // If item has a custom price, we need to extract the base price
-            // For now, we'll use the base price from StandardItem and add position fee separately
-            baseItemPrice = Number(item.standardItemId.price); // Use base price from StandardItem
-          } else {
-            // Use base price from StandardItem
-            baseItemPrice = Number(item.standardItemId.price);
-          }
-
-          // Calculate position fee (multiplied by quantity)
-          if (item.Objectsposition === 'InsideWithDismantling') {
-            positionFee = item.standardItemId.insideWithDismantlingPrice;
-          } else if (item.Objectsposition === 'Inside') {
-            positionFee = item.standardItemId.insidePrice;
-          }
-          // Outside position has no additional fee
-
-          // Total price for this item: (baseItemPrice * quantity) + (positionFee * quantity)
+          const baseItemPrice = unitPriceForLine(item, item.standardItemId);
+          const positionFee = positionFeeForLine(item, item.standardItemId);
           const totalItemPrice = (baseItemPrice * itemQuantity) + (positionFee * itemQuantity);
 
           return {
@@ -5016,6 +4973,9 @@ const taskCtrl = {
         quantity: item.quantity || 1,
         Objectsposition: item.Objectsposition || 'Outside',
         price: item.price,
+        positionFeeInside: item.positionFeeInside,
+        positionFeeDismantling: item.positionFeeDismantling,
+        positionFee: item.positionFee,
         customPrice: item.customPrice
       }));
 
@@ -5329,12 +5289,8 @@ const taskCtrl = {
           const quantity = Number(item.quantity) || 1;
 
           if (item.standardItemId) {
-            itemPrice = Number(item.standardItemId.price);
-            if (item.Objectsposition === 'InsideWithDismantling') {
-              positionFee = Number(item.standardItemId.insideWithDismantlingPrice);
-            } else if (item.Objectsposition === 'Inside') {
-              positionFee = Number(item.standardItemId.insidePrice);
-            }
+            itemPrice = unitPriceForLine(item, item.standardItemId);
+            positionFee = positionFeeForLine(item, item.standardItemId);
             preliminarySubtotal += (itemPrice * quantity) + (positionFee * quantity);
           } else if (item.object && item.price) {
             preliminarySubtotal += Number(item.price) * quantity;
@@ -5369,6 +5325,9 @@ const taskCtrl = {
           quantity: item.quantity || 1,
           Objectsposition: item.Objectsposition || 'Outside',
           price: item.price,
+          positionFeeInside: item.positionFeeInside,
+          positionFeeDismantling: item.positionFeeDismantling,
+          positionFee: item.positionFee,
           customPrice: item.customPrice
         }));
 
@@ -5403,25 +5362,8 @@ const taskCtrl = {
             const quantity = item.quantity || 1;
             let itemPrice = 0;
 
-            // Calculate base item price (without position fees) multiplied by quantity
-            if (item.price && !isNaN(Number(item.price))) {
-              // If item has a custom price, we need to extract the base price
-              // For now, we'll use the base price from StandardItem and add position fee separately
-              itemPrice = Number(item.standardItemId.price); // Use base price from StandardItem
-            } else {
-              // Use base price from StandardItem
-              itemPrice = Number(item.standardItemId.price);
-            }
-
-            // Calculate position fee (multiplied by quantity)
-            let positionFee = 0;
-            if (item.Objectsposition === 'InsideWithDismantling') {
-              positionFee = item.standardItemId.insideWithDismantlingPrice;
-            } else if (item.Objectsposition === 'Inside') {
-              positionFee = item.standardItemId.insidePrice;
-            }
-            // Outside position has no additional fee
-
+            itemPrice = unitPriceForLine(item, item.standardItemId);
+            const positionFee = positionFeeForLine(item, item.standardItemId);
             basePrice += (itemPrice * quantity) + (positionFee * quantity);
           });
 
@@ -5515,8 +5457,8 @@ const taskCtrl = {
           .map((item) => {
             let itemPrice = 0;
             // Use the price from the item if available, otherwise use position-specific prices
-            if (item.price && !isNaN(Number(item.price))) {
-              itemPrice = Number(item.price);
+            if (storedLineTotal(item)) {
+              itemPrice = storedLineTotal(item);
             } else {
               // Fallback to position-specific prices from StandardItem
               if (item.Objectsposition === 'InsideWithDismantling') {
@@ -5647,12 +5589,8 @@ const taskCtrl = {
         const quantity = Number(item.quantity) || 1;
 
         if (item.standardItemId) {
-          itemPrice = Number(item.standardItemId.price);
-          if (item.Objectsposition === 'InsideWithDismantling') {
-            positionFee = Number(item.standardItemId.insideWithDismantlingPrice);
-          } else if (item.Objectsposition === 'Inside') {
-            positionFee = Number(item.standardItemId.insidePrice);
-          }
+          itemPrice = unitPriceForLine(item, item.standardItemId);
+          positionFee = positionFeeForLine(item, item.standardItemId);
           preliminarySubtotal += (itemPrice * quantity) + (positionFee * quantity);
         } else if (item.object && item.price) {
           preliminarySubtotal += Number(item.price) * quantity;
@@ -5694,6 +5632,9 @@ const taskCtrl = {
           quantity: item.quantity || 1,
           Objectsposition: item.Objectsposition || 'Outside',
           price: item.price,
+          positionFeeInside: item.positionFeeInside,
+          positionFeeDismantling: item.positionFeeDismantling,
+          positionFee: item.positionFee,
           customPrice: item.customPrice
         }));
 
@@ -5796,7 +5737,7 @@ const taskCtrl = {
             : 'Custom Item',
           quantity: item.quantity || 1,
           price: item.standardItemId
-            ? item.standardItemId.price
+            ? unitPriceForLine(item, item.standardItemId)
             : item.price || 0,
         }));
 
@@ -5951,16 +5892,9 @@ const taskCtrl = {
         let positionFee = 0; // Declare positionFee at the proper scope
 
         if (item.standardItemId) {
-          // Base item price (outside position)
-          itemPrice = Number(item.standardItemId.price);
+          itemPrice = unitPriceForLine(item, item.standardItemId);
           itemDescription = item.standardItemId.itemName;
-
-          // Position fee (multiplied by quantity)
-          if (item.Objectsposition === 'InsideWithDismantling') {
-            positionFee = Number(item.standardItemId.insideWithDismantlingPrice);
-          } else if (item.Objectsposition === 'Inside') {
-            positionFee = Number(item.standardItemId.insidePrice);
-          }
+          positionFee = positionFeeForLine(item, item.standardItemId);
         } else if (item.object) {
           itemPrice = Number(item.price);
           itemDescription = item.object;
@@ -6054,6 +5988,9 @@ const taskCtrl = {
           quantity: item.quantity || 1,
           Objectsposition: item.Objectsposition || 'Outside',
           price: item.price,
+          positionFeeInside: item.positionFeeInside,
+          positionFeeDismantling: item.positionFeeDismantling,
+          positionFee: item.positionFee,
           customPrice: item.customPrice
         }));
 
@@ -6675,7 +6612,7 @@ const taskCtrl = {
             : 'Custom Item',
           quantity: item.quantity || 1,
           price: item.standardItemId
-            ? item.standardItemId.price
+            ? unitPriceForLine(item, item.standardItemId)
             : item.price || 0,
         }));
 
@@ -6942,6 +6879,9 @@ const taskCtrl = {
             quantity: item.quantity || 1,
             Objectsposition: item.Objectsposition || 'Outside',
             price: item.price,
+            positionFeeInside: item.positionFeeInside,
+            positionFeeDismantling: item.positionFeeDismantling,
+            positionFee: item.positionFee,
             customPrice: item.customPrice
           }));
 
@@ -7109,7 +7049,7 @@ const taskCtrl = {
               breakdown: task.items.map(i => ({
                 itemDescription: i.standardItemId ? i.standardItemId.itemName : i.object,
                 quantity: i.quantity || 1,
-                price: i.standardItemId ? i.standardItemId.price : i.price || 0,
+                price: i.standardItemId ? unitPriceForLine(i, i.standardItemId) : i.price || 0,
               })),
             }).catch(console.error);
           }
@@ -7159,6 +7099,9 @@ const taskCtrl = {
             quantity: item.quantity || 1,
             Objectsposition: item.Objectsposition || 'Outside',
             price: item.price,
+            positionFeeInside: item.positionFeeInside,
+            positionFeeDismantling: item.positionFeeDismantling,
+            positionFee: item.positionFee,
             customPrice: item.customPrice
           }));
 
@@ -7345,7 +7288,7 @@ const taskCtrl = {
               breakdown: task.items.map(i => ({
                 itemDescription: i.standardItemId ? i.standardItemId.itemName : i.object,
                 quantity: i.quantity || 1,
-                price: i.standardItemId ? i.standardItemId.price : i.price || 0,
+                price: i.standardItemId ? unitPriceForLine(i, i.standardItemId) : i.price || 0,
               })),
             }).catch(console.error);
           }
@@ -7525,15 +7468,8 @@ const taskCtrl = {
         let positionFee = 0; // Declare positionFee at the proper scope
 
         if (item.standardItemId) {
-          // Base item price (outside position)
-          itemPrice = Number(item.standardItemId.price);
-
-          // Position fee (multiplied by quantity)
-          if (item.Objectsposition === 'InsideWithDismantling') {
-            positionFee = Number(item.standardItemId.insideWithDismantlingPrice);
-          } else if (item.Objectsposition === 'Inside') {
-            positionFee = Number(item.standardItemId.insidePrice);
-          }
+          itemPrice = unitPriceForLine(item, item.standardItemId);
+          positionFee = positionFeeForLine(item, item.standardItemId);
         } else {
           // Custom items use their own price
           itemPrice = Number(item.price);
