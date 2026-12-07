@@ -113,6 +113,10 @@ const taskSchema = new Schema(
         },
         quantity: { type: Number, default: 0 },
         price: { type: Number },
+        /** Standard lines: Inside fee per unit, frozen when the line is created. */
+        positionFeeInside: { type: Number },
+        /** Standard lines: Inside-with-dismantling fee per unit, frozen when the line is created. */
+        positionFeeDismantling: { type: Number },
         spaceOfVan: { type: Number, required: false },
         timespentOutside: { type: Number, required: false },
         timespentInside: { type: Number, required: false },

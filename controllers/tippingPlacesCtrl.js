@@ -109,6 +109,10 @@ function normalizeTippingPlaceBody(body) {
         data.hidden = normalizeBoolean(data.hidden);
     }
 
+    if ('preferred' in data) {
+        data.preferred = normalizeBoolean(data.preferred);
+    }
+
     return data;
 }
 

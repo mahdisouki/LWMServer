@@ -10,6 +10,7 @@ const Task = require('../models/Task');
 const StandardItem = require('../models/StandardItem');
 const { cancelScheduledPaymentLinkRetry } = require('./failedPaymentLinkService');
 const { usesAdminPricing, usesPublicAutomaticPricing, isBasketPercentageDiscount } = require('../utils/orderPricingMode');
+const { unitPriceForLine, positionFeeForLine } = require('../utils/orderLinePrice');
 const {
   addStagingToSubject,
   addStagingBanner,
@@ -301,15 +302,12 @@ module.exports = {
     task.items.forEach((item) => {
       // For custom items, use item.price; for standard items, use standardItemId.price
       const itemPrice = item.standardItemId
-        ? (item.standardItemId.price * item.quantity || 0)
+        ? (unitPriceForLine(item, item.standardItemId) * item.quantity || 0)
         : (item.price * item.quantity || 0);
 
-      const positionPricePerUnit =
-        item.Objectsposition === 'InsideWithDismantling'
-          ? (item.standardItemId?.insideWithDismantlingPrice || 0)
-          : item.Objectsposition === 'Inside'
-            ? (item.standardItemId?.insidePrice || 0)
-            : 0;
+      const positionPricePerUnit = item.standardItemId
+        ? positionFeeForLine(item, item.standardItemId)
+        : 0;
 
       const positionPrice = positionPricePerUnit * (item.quantity || 1);
       const itemSubtotal = itemPrice + positionPrice;
@@ -324,7 +322,7 @@ module.exports = {
         finalItemTotal = (customPrice * item.quantity) + positionPrice;
         // Calculate discount: (originalPrice - customPrice) * quantity
         const originalItemPrice = item.standardItemId
-          ? Number(item.standardItemId.price)
+          ? Number(unitPriceForLine(item, item.standardItemId))
           : Number(item.price);
         itemDiscountTotal += (originalItemPrice - customPrice) * item.quantity;
       }
@@ -449,15 +447,12 @@ module.exports = {
       .map((item) => {
         // For custom items, use item.price; for standard items, use standardItemId.price
         const itemPrice = item.standardItemId
-          ? (item.standardItemId.price * item.quantity || 0)
+          ? (unitPriceForLine(item, item.standardItemId) * item.quantity || 0)
           : (item.price * item.quantity || 0);
 
-        const positionPricePerUnit =
-          item.Objectsposition === 'InsideWithDismantling'
-            ? (item.standardItemId?.insideWithDismantlingPrice || 0)
-            : item.Objectsposition === 'Inside'
-              ? (item.standardItemId?.insidePrice || 0)
-              : 0;
+        const positionPricePerUnit = item.standardItemId
+          ? positionFeeForLine(item, item.standardItemId)
+          : 0;
 
         const positionPrice = positionPricePerUnit * (item.quantity || 1);
         const itemSubtotal = itemPrice + positionPrice;
@@ -477,7 +472,7 @@ module.exports = {
 
         // Get the correct price for display
         const displayPrice = item.standardItemId
-          ? (item.standardItemId.price || 0)
+          ? (unitPriceForLine(item, item.standardItemId) || 0)
           : (item.price || 0);
 
         if (showDiscountColumn) {
@@ -1094,15 +1089,12 @@ module.exports = {
     // Calculate subtotal from items (before discounts)
     task.items.forEach((item) => {
       const itemPrice = item.standardItemId
-        ? (item.standardItemId.price * item.quantity || 0)
+        ? (unitPriceForLine(item, item.standardItemId) * item.quantity || 0)
         : (item.price * item.quantity || 0);
 
-      const positionPricePerUnit =
-        item.Objectsposition === 'InsideWithDismantling'
-          ? (item.standardItemId?.insideWithDismantlingPrice || 0)
-          : item.Objectsposition === 'Inside'
-            ? (item.standardItemId?.insidePrice || 0)
-            : 0;
+      const positionPricePerUnit = item.standardItemId
+        ? positionFeeForLine(item, item.standardItemId)
+        : 0;
 
       const positionPrice = positionPricePerUnit * (item.quantity || 1);
       const itemSubtotal = itemPrice + positionPrice;
@@ -1110,7 +1102,7 @@ module.exports = {
       if (task.hasDiscount && task.discountType === "perItem" && item.customPrice) {
         const customPrice = Number(item.customPrice);
         const originalItemPrice = item.standardItemId
-          ? Number(item.standardItemId.price)
+          ? Number(unitPriceForLine(item, item.standardItemId))
           : Number(item.price);
         itemDiscountTotal += (originalItemPrice - customPrice) * item.quantity;
       }
@@ -1329,15 +1321,12 @@ module.exports = {
       task.items.forEach((item) => {
         // For custom items, use item.price; for standard items, use standardItemId.price
         const itemPrice = item.standardItemId
-          ? (item.standardItemId.price * item.quantity || 0)
+          ? (unitPriceForLine(item, item.standardItemId) * item.quantity || 0)
           : (item.price * item.quantity || 0);
 
-        const positionPricePerUnit =
-          item.Objectsposition === 'InsideWithDismantling'
-            ? (item.standardItemId?.insideWithDismantlingPrice || 0)
-            : item.Objectsposition === 'Inside'
-              ? (item.standardItemId?.insidePrice || 0)
-              : 0;
+        const positionPricePerUnit = item.standardItemId
+          ? positionFeeForLine(item, item.standardItemId)
+          : 0;
 
         const positionPrice = positionPricePerUnit * (item.quantity || 1);
         const itemSubtotal = itemPrice + positionPrice;
@@ -1347,7 +1336,7 @@ module.exports = {
           const customPrice = Number(item.customPrice);
           // Calculate discount: (originalPrice - customPrice) * quantity
           const originalItemPrice = item.standardItemId
-            ? Number(item.standardItemId.price)
+            ? Number(unitPriceForLine(item, item.standardItemId))
             : Number(item.price);
           itemDiscountTotal += (originalItemPrice - customPrice) * item.quantity;
         }

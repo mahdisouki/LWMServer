@@ -82,6 +82,10 @@ const TippingPlaceSchema = new Schema({
         type: Boolean,
         default: false,
     },
+    preferred: {
+        type: Boolean,
+        default: false,
+    },
     paymentInstructions: {
         type: String,
     },

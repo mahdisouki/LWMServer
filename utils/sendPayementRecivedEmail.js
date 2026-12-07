@@ -14,6 +14,7 @@ const {
   buildBankTransferDetailsHtml,
 } = require('./emailHelpers');
 const { usesAdminPricing, usesPublicAutomaticPricing, isBasketPercentageDiscount } = require('./orderPricingMode');
+const { unitPriceForLine, positionFeeForLine } = require('./orderLinePrice');
 const transporter = nodemailer.createTransport({
   service: 'gmail',
   auth: {
@@ -210,15 +211,12 @@ module.exports = {
     task.items.forEach((item) => {
       // For custom items, use item.price; for standard items, use standardItemId.price
       const itemPrice = item.standardItemId
-        ? (item.standardItemId.price * item.quantity || 0)
+        ? (unitPriceForLine(item, item.standardItemId) * item.quantity || 0)
         : (item.price * item.quantity || 0);
 
-      const positionPricePerUnit =
-        item.Objectsposition === 'InsideWithDismantling'
-          ? (item.standardItemId?.insideWithDismantlingPrice || 0)
-          : item.Objectsposition === 'Inside'
-            ? (item.standardItemId?.insidePrice || 0)
-            : 0;
+      const positionPricePerUnit = item.standardItemId
+        ? positionFeeForLine(item, item.standardItemId)
+        : 0;
 
       const positionPrice = positionPricePerUnit * (item.quantity || 1);
       const itemSubtotal = itemPrice + positionPrice;
@@ -308,15 +306,12 @@ module.exports = {
       .map((item) => {
         // For custom items, use item.price; for standard items, use standardItemId.price
         const itemPrice = item.standardItemId
-          ? (item.standardItemId.price * item.quantity || 0)
+          ? (unitPriceForLine(item, item.standardItemId) * item.quantity || 0)
           : (item.price * item.quantity || 0);
 
-        const positionPricePerUnit =
-          item.Objectsposition === 'InsideWithDismantling'
-            ? (item.standardItemId?.insideWithDismantlingPrice || 0)
-            : item.Objectsposition === 'Inside'
-              ? (item.standardItemId?.insidePrice || 0)
-              : 0;
+        const positionPricePerUnit = item.standardItemId
+          ? positionFeeForLine(item, item.standardItemId)
+          : 0;
 
         const positionPrice = positionPricePerUnit * (item.quantity || 1);
         const itemSubtotal = itemPrice + positionPrice;
@@ -336,7 +331,7 @@ module.exports = {
 
         // Get the correct price for display
         const displayPrice = item.standardItemId
-          ? (item.standardItemId.price || 0)
+          ? (unitPriceForLine(item, item.standardItemId) || 0)
           : (item.price || 0);
 
         if (showDiscountColumn) {
