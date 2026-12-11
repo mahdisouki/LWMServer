@@ -255,6 +255,10 @@ const taskSchema = new Schema(
     followUp: { type: String, default: '', trim: true },
     industry: { type: String, default: '', trim: true },
     call: { type: Boolean, default: false },
+    /** Admin tick in the business emails list. Cron sends the thank-you once this is on. */
+    businessThankYou: { type: Boolean, default: false },
+    businessThankYouSent: { type: Boolean, default: false },
+    businessThankYouSentAt: { type: Date },
     additionalNotes: { type: String, required: false },
     privateNotes: { type: String },
     itemDescription: { type: String, required: false },
@@ -674,6 +678,11 @@ taskSchema.index({ paymentStatus: 1, taskStatus: 1 });
 taskSchema.index({ date: 1, createdAt: -1 });
 taskSchema.index({ taskStatus: 1, paymentStatus: 1, finishDate: 1 });
 taskSchema.index({ isBusinessEmail: 1, createdAt: -1 });
+taskSchema.index({
+  isBusinessEmail: 1,
+  businessThankYou: 1,
+  businessThankYouSent: 1,
+});
 
 taskSchema.index({ trafficSource: 1, createdAt: -1 });
 taskSchema.index({ subsource: 1, createdAt: -1 });

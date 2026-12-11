@@ -9,6 +9,7 @@ const paypal = require('@paypal/checkout-server-sdk');
 const mongoose = require('mongoose');
 const { emitNotificationToUser, emitRefresh } = require('../socket.js');
 const paginateQuery = require('../utils/paginationHelper');
+const { escapeRegex } = require('../utils/brokerHelpers');
 const { syncTaskQuotationLink } = require('../services/quotationTaskMatchingService');
 const {
   buildCompletedPaidQuery,
@@ -2669,13 +2670,13 @@ const taskCtrl = {
   updateBusinessCustomerMeta: async (req, res) => {
     try {
       const { taskId } = req.params;
-      const { note, followUp, industry, call } = req.body;
+      const { note, followUp, industry, call, businessThankYou } = req.body;
 
       if (!mongoose.Types.ObjectId.isValid(taskId)) {
         return res.status(400).json({ message: 'Invalid task ID.' });
       }
 
-      const task = await Task.findById(taskId).select('isBusinessEmail');
+      const task = await Task.findById(taskId).select('isBusinessEmail email');
       if (!task) {
         return res.status(404).json({ message: 'Task not found.' });
       }
@@ -2693,17 +2694,34 @@ const taskCtrl = {
       if (call !== undefined) {
         update.call = call === true || call === 'true';
       }
+      if (businessThankYou !== undefined) {
+        update.businessThankYou = businessThankYou === true || businessThankYou === 'true';
+      }
 
       if (Object.keys(update).length === 0) {
         return res.status(400).json({
           message:
-            'At least one of note, followUp, industry, or call is required.',
+            'At least one of note, followUp, industry, call, or businessThankYou is required.',
         });
       }
 
       const updatedTask = await Task.findByIdAndUpdate(taskId, update, {
         new: true,
       });
+
+      // The thank-you goes to an email address, not an order: tick/untick every
+      // not-yet-sent order sharing this email so they stay in step.
+      const email = task.email ? String(task.email).trim() : '';
+      if (update.businessThankYou !== undefined && email) {
+        await Task.updateMany(
+          {
+            _id: { $ne: task._id },
+            email: new RegExp(`^${escapeRegex(email)}$`, 'i'),
+            businessThankYouSent: { $ne: true },
+          },
+          { $set: { businessThankYou: update.businessThankYou } },
+        );
+      }
 
       res.status(200).json({
         message: 'Business customer metadata updated successfully.',

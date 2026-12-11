@@ -34,6 +34,7 @@ connectToDatabase()
     require('./cron/clearChats');
     require('./cron/autoEndShifts');
     require('./cron/sendReviewEmails');
+    require('./cron/sendBusinessThankYouEmails');
     require('./cron/refreshInstagramToken');
     require('./cron/checkQuotationReminders');
     require('./cron/deleteExpiredCoupons');
