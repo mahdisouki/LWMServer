@@ -2676,7 +2676,7 @@ const taskCtrl = {
         return res.status(400).json({ message: 'Invalid task ID.' });
       }
 
-      const task = await Task.findById(taskId).select('isBusinessEmail email');
+      const task = await Task.findById(taskId).select('isBusinessEmail email businessThankYouSent');
       if (!task) {
         return res.status(404).json({ message: 'Task not found.' });
       }
@@ -2684,6 +2684,13 @@ const taskCtrl = {
       if (!task.isBusinessEmail) {
         return res.status(400).json({
           message: 'Task does not have a professional business email.',
+        });
+      }
+
+      // Once the thank-you has gone out it can't be re-queued or unticked.
+      if (businessThankYou !== undefined && task.businessThankYouSent) {
+        return res.status(409).json({
+          message: 'Thank-you email has already been sent to this customer.',
         });
       }
 
@@ -2716,7 +2723,7 @@ const taskCtrl = {
         await Task.updateMany(
           {
             _id: { $ne: task._id },
-            email: new RegExp(`^${escapeRegex(email)}$`, 'i'),
+            email: new RegExp(`^\\s*${escapeRegex(email)}\\s*$`, 'i'),
             businessThankYouSent: { $ne: true },
           },
           { $set: { businessThankYou: update.businessThankYou } },

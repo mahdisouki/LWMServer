@@ -256,7 +256,7 @@ router.get('/tasks/lock-status/:taskId', isAuth, taskCtrl.getTaskLockStatus);
 router.post('/tasks/take-over/:taskId', isAuth, checkRole('Admin'), taskCtrl.takeOverOrder);
 router.post('/create-request', multer.array('clientObjectPhotos'), taskCtrl.createTask);
 router.post('/assignTruck/:taskId', isAuth, checkRole('Admin'), taskCtrl.assignTruckToTask);
-router.get('/tasks/business-customers', taskCtrl.getBusinessCustomerTasks);
+router.get('/tasks/business-customers', isAuth, checkRole('Admin'), taskCtrl.getBusinessCustomerTasks);
 router.patch(
   '/tasks/:taskId/business-customer/remove',
   isAuth,

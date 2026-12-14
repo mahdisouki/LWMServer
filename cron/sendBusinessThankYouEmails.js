@@ -32,22 +32,51 @@ async function findEmailsAlreadySent(emails) {
 
   const rows = await Task.aggregate([
     { $match: { businessThankYouSent: true, email: { $type: 'string', $ne: '' } } },
-    { $project: { emailNorm: { $toLower: '$email' } } },
+    // Trim + lowercase so stored emails with stray spaces compare like normalizeEmail().
+    { $project: { emailNorm: { $toLower: { $trim: { input: '$email' } } } } },
     { $match: { emailNorm: { $in: emails } } },
   ]);
 
   return new Set(rows.map((row) => row.emailNorm));
 }
 
-async function markEmailSent(emailNormalized, sentAt) {
+// Case-insensitive match that tolerates leading/trailing spaces in the stored email.
+function emailMatch(emailNormalized) {
   const escaped = emailNormalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  await Task.updateMany(
-    {
-      email: new RegExp(`^${escaped}$`, 'i'),
-      businessThankYou: true,
-      businessThankYouSent: { $ne: true },
-    },
+  return new RegExp(`^\\s*${escaped}\\s*$`, 'i');
+}
+
+/**
+ * Claim-before-send: mark every ticked, not-yet-sent row for this address as sent
+ * BEFORE the email goes out, so a crash after sending can't cause a second send.
+ * Returns the ids this run claimed (empty = another run already claimed them).
+ */
+async function claimEmail(emailNormalized, sentAt) {
+  const candidates = await Task.find({
+    email: emailMatch(emailNormalized),
+    businessThankYou: true,
+    businessThankYouSent: { $ne: true },
+  }).select('_id').lean();
+  if (!candidates.length) return [];
+
+  const ids = candidates.map((doc) => doc._id);
+  const result = await Task.updateMany(
+    { _id: { $in: ids }, businessThankYouSent: { $ne: true } },
     { $set: { businessThankYouSent: true, businessThankYouSentAt: sentAt } },
+  );
+  if (!result.modifiedCount) return [];
+
+  const owned = await Task.find({ _id: { $in: ids }, businessThankYouSentAt: sentAt })
+    .select('_id')
+    .lean();
+  return owned.map((doc) => doc._id);
+}
+
+// Undo this run's claim after a failed send, so the address retries next Wednesday.
+async function releaseClaim(claimedIds, sentAt) {
+  await Task.updateMany(
+    { _id: { $in: claimedIds }, businessThankYouSentAt: sentAt },
+    { $set: { businessThankYouSent: false }, $unset: { businessThankYouSentAt: 1 } },
   );
 }
 
@@ -108,15 +137,34 @@ async function sendScheduledBusinessThankYouEmails() {
           continue;
         }
 
+        const sentAt = new Date();
+        let claimedIds;
+        try {
+          claimedIds = await claimEmail(emailNormalized, sentAt);
+        } catch (error) {
+          // A DB hiccup on one address must not stop the whole run.
+          console.error(`[Business Thank You] Error claiming ${task.email} for task ${task.orderNumber}:`, error);
+          continue;
+        }
+
+        if (!claimedIds.length) {
+          // Another run claimed this address first; it will send it.
+          emailsSkipped++;
+          continue;
+        }
+
         try {
           await sendBusinessThankYouEmail(task);
-          const sentAt = new Date();
-          await markEmailSent(emailNormalized, sentAt);
           processedCustomers.add(emailNormalized);
           emailsSent++;
           console.log(`[Business Thank You] Sent to ${task.email} for task ${task.orderNumber}`);
         } catch (error) {
           console.error(`[Business Thank You] Error sending to ${task.email} for task ${task.orderNumber}:`, error);
+          try {
+            await releaseClaim(claimedIds, sentAt);
+          } catch (releaseError) {
+            console.error(`[Business Thank You] Error releasing claim for ${task.email} (rows stay marked sent):`, releaseError);
+          }
         }
       }
 
