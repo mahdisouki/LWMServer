@@ -5,6 +5,9 @@ const Notification = require('../models/Notification');
 // Get time threshold from environment variable (default to 30 minutes if not set)
 const UNPAID_JOB_THRESHOLD_MINUTES = process.env.UNPAID_JOB_THRESHOLD_MINUTES || 30;
 
+// A job that stays unpaid is reminded about once per this interval, not every run.
+const UNPAID_REMINDER_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
 // Function to check for unpaid completed jobs
 async function checkUnpaidCompletedJobs() {
     try {
@@ -15,11 +18,17 @@ async function checkUnpaidCompletedJobs() {
         // 1. Completed
         // 2. Unpaid
         // 3. Finished more than threshold minutes ago
+        // 4. Never notified, or last notified more than 24 hours ago (daily reminder until paid)
+        const reminderDueBefore = new Date(Date.now() - UNPAID_REMINDER_INTERVAL_MS);
         const unpaidJobs = await Task.find({
             taskStatus: 'Completed',
             paymentStatus: 'Unpaid',
-            finishDate: { $lt: thresholdTimeAgo }
-        });
+            finishDate: { $lt: thresholdTimeAgo },
+            $or: [
+                { unpaidAlertSentAt: null },
+                { unpaidAlertSentAt: { $lte: reminderDueBefore } }
+            ]
+        }).select('_id orderNumber');
 
         // Send notifications for each unpaid job
         for (const job of unpaidJobs) {
@@ -31,6 +40,13 @@ async function checkUnpaidCompletedJobs() {
             });
 
             await notification.save();
+
+            // Remember when we notified, so the next one is in 24 hours, not in 5 minutes.
+            await Task.updateOne(
+                { _id: job._id },
+                { $set: { unpaidAlertSentAt: new Date() } },
+                { timestamps: false }
+            );
         }
 
         console.log(`Checked for unpaid jobs. Found ${unpaidJobs.length} unpaid completed jobs older than ${UNPAID_JOB_THRESHOLD_MINUTES} minutes.`);

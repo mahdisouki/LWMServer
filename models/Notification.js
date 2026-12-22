@@ -62,5 +62,8 @@ notificationSchema.index({ userId: 1, read: 1, createdAt: -1 });
 // The userId index above cannot serve a collection-wide delete.
 notificationSchema.index({ read: 1, createdAt: 1 });
 
+// Midnight cleanup: deleteMany({ createdAt: { $lt } }) for notifications older than 30 days.
+notificationSchema.index({ createdAt: 1 });
+
 const Notification = mongoose.model("Notification", notificationSchema);
 module.exports = Notification;

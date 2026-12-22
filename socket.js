@@ -216,16 +216,24 @@ const initSocket = (server) => {
       const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
 
       // Find completed tasks that are online payment method, unpaid, and completed more than 30 minutes ago
+      // Notify once, then again every 24 hours until paid (null also matches
+      // tasks without the field). Without this, every run re-notified every admin.
+      const reminderDueBefore = new Date(Date.now() - 24 * 60 * 60 * 1000);
       const unpaidTasks = await Task.find({
         paymentMethod: 'online',
         paymentStatus: 'Unpaid',
         taskStatus: 'Completed',
-        updatedAt: { $lte: thirtyMinutesAgo }
-      });
-      console.log(unpaidTasks)
+        updatedAt: { $lte: thirtyMinutesAgo },
+        $or: [
+          { unpaidOnlineAlertSentAt: null },
+          { unpaidOnlineAlertSentAt: { $lte: reminderDueBefore } }
+        ]
+      }).select('_id orderNumber');
+      if (!unpaidTasks.length) return;
+
       // Get admin users
-      const adminUsers = await User.find({ roleType: 'Admin' });
-      console.log(adminUsers)
+      const adminUsers = await User.find({ roleType: 'Admin' }).select('_id');
+      console.log(`[Unpaid online tasks] Notifying ${adminUsers.length} admins about ${unpaidTasks.length} tasks`);
       // Send notification to each admin
       for (const task of unpaidTasks) {
         const notificationMessage = `Task #${task.orderNumber} has been completed but payment is still pending`;
@@ -233,13 +241,20 @@ const initSocket = (server) => {
         for (const admin of adminUsers) {
           await emitNotificationToUser(admin._id, 'Orders', notificationMessage);
         }
+
+        // Mark as notified; timestamps: false keeps updatedAt unchanged.
+        await Task.updateOne(
+          { _id: task._id },
+          { $set: { unpaidOnlineAlertSentAt: new Date() } },
+          { timestamps: false }
+        );
       }
     } catch (error) {
       console.error('Error checking unpaid online tasks:', error);
     }
   };
 
-  // Run the check every 5 minutes
+  // Run the check every 30 minutes
   setInterval(checkUnpaidOnlineTasks, 30 * 60 * 1000);
 
   // Middleware to authenticate socket connections

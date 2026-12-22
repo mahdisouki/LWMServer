@@ -274,6 +274,10 @@ const taskSchema = new Schema(
     customerNotPresent: { type: Boolean, default: false }, // Driver can tick if customer is not present
     repeatCustomer: { type: Number, default: 0 },
     reviewRequestSent: { type: Boolean, default: false },
+    // Last time cron/checkUnpaidJobs notified about this unpaid job (re-notifies every 24h until paid).
+    unpaidAlertSentAt: { type: Date, default: null },
+    // Last time socket.js checkUnpaidOnlineTasks notified admins (re-notifies every 24h until paid).
+    unpaidOnlineAlertSentAt: { type: Date, default: null },
     preventReviewEmail: { type: Boolean, default: false }, // Prevent sending review email for this task
     wasteTransferNoteSent: { type: Boolean, default: false },
     retargetingEmailSent: { type: Boolean, default: false }, // Track if retargeting email was sent
@@ -694,6 +698,8 @@ taskSchema.index({ createdByType: 1, paymentStatus: 1, createdAt: -1, trafficSou
 taskSchema.index({ quotationId: 1, createdAt: 1, paymentStatus: 1 });
 // Narrows the privateNotes regex scan in repeatCustomerSync to MigrationScript rows.
 taskSchema.index({ createdBy: 1 });
+// Email lookups (payment-link retries, business thank-you claim).
+taskSchema.index({ email: 1, createdAt: -1 });
 
 const Task = mongoose.model("Task", taskSchema);
 module.exports = Task;

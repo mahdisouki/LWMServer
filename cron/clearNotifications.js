@@ -14,8 +14,18 @@ cron.schedule('0 0 * * *', async () => {
             read: true,
         });
 
+        // Unread notifications are never cleared above, so also drop anything
+        // older than 30 days whether read or not, to stop the collection growing forever.
+        const thirtyDaysAgo = new Date();
+        thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+        thirtyDaysAgo.setHours(0, 0, 0, 0);
+
+        const staleResult = await Notification.deleteMany({
+            createdAt: { $lt: thirtyDaysAgo },
+        });
+
         console.log(
-            `Cleared old notifications at midnight. Deleted count: ${result.deletedCount}`
+            `Cleared old notifications at midnight. Deleted count: ${result.deletedCount} read (>7 days), ${staleResult.deletedCount} any (>30 days)`
         );
     } catch (error) {
         console.error('Error clearing notifications at midnight:', error);
