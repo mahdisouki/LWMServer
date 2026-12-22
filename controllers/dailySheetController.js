@@ -12,6 +12,7 @@ const Payroll = require('../models/Payroll');
 const Expense = require('../models/Expense');
 const { recalculatePayrollExpenses } = require('./expenseController');
 const Fuel = require('../models/Fuel');
+const { resolveFuelUnit, applyFuelUnit } = require('../services/fuelUnitService');
 const dailySheetController = {
   generateDailySheetsForAllDrivers: async (req, res) => {
     try {
@@ -366,6 +367,13 @@ const dailySheetController = {
         dailySheetId: dailySheet ? dailySheet._id : undefined,
       };
 
+      const fuelUnit = await resolveFuelUnit({
+        driverId,
+        date: fuelPayload.date,
+        dailySheet,
+      });
+      applyFuelUnit(fuelPayload, fuelUnit);
+
       const fuel = await Fuel.create(fuelPayload);
 
       if (dailySheet) {
@@ -416,6 +424,16 @@ const dailySheetController = {
           if (litres !== undefined) fuel.litres = Number(litres);
           if (station !== undefined) fuel.station = station;
           if (time !== undefined) fuel.time = new Date(time);
+          if (!fuel.truckId) {
+            const fuelUnit = await resolveFuelUnit({
+              driverId,
+              date: fuel.date,
+              dailySheet: fuel.dailySheetId
+                ? await DailySheet.findById(fuel.dailySheetId).select('truckId vanId date').lean()
+                : null,
+            });
+            applyFuelUnit(fuel, fuelUnit);
+          }
           await fuel.save();
           return res.status(200).json({ message: 'Fuel log updated', fuelLog: fuel });
         }
@@ -441,14 +459,23 @@ const dailySheetController = {
           fuel.dailySheetId = targetDailySheet._id;
           fuel.linkedToDailySheet = true;
           fuel.date = targetDailySheet.date || newStartDate;
-          await fuel.save();
-          targetDailySheet.fuelLogs.push(fuel._id);
-          await targetDailySheet.save();
         } else {
           fuel.dailySheetId = undefined;
           fuel.linkedToDailySheet = false;
           fuel.date = newStartDate;
-          await fuel.save();
+        }
+
+        const movedUnit = await resolveFuelUnit({
+          driverId,
+          date: fuel.date,
+          dailySheet: targetDailySheet,
+        });
+        applyFuelUnit(fuel, movedUnit);
+        await fuel.save();
+
+        if (targetDailySheet) {
+          targetDailySheet.fuelLogs.push(fuel._id);
+          await targetDailySheet.save();
         }
 
         res.status(200).json({ message: 'Fuel log updated and moved to new date', fuelLog: fuel });
@@ -457,6 +484,16 @@ const dailySheetController = {
         if (litres !== undefined) fuel.litres = Number(litres);
         if (station !== undefined) fuel.station = station;
         if (time !== undefined) fuel.time = new Date(time);
+        if (!fuel.truckId) {
+          const fuelUnit = await resolveFuelUnit({
+            driverId,
+            date: fuel.date,
+            dailySheet: fuel.dailySheetId
+              ? await DailySheet.findById(fuel.dailySheetId).select('truckId vanId date').lean()
+              : null,
+          });
+          applyFuelUnit(fuel, fuelUnit);
+        }
         await fuel.save();
 
         res.status(200).json({ message: 'Fuel log updated', fuelLog: fuel });
@@ -500,10 +537,101 @@ const dailySheetController = {
   },
   getAllFuelLogs: async (req, res) => {
     try {
-      const fuels = await Fuel.find({})
-        .sort({ time: -1 })
-        .populate({ path: 'dailySheetId', select: 'driverId date' })
-        .lean();
+      const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+      const skip = (page - 1) * limit;
+
+      const filter = {};
+      const driverIds = [];
+      if (req.query.driverId) driverIds.push(String(req.query.driverId));
+      if (req.query.driverIds) {
+        String(req.query.driverIds)
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean)
+          .forEach((id) => driverIds.push(id));
+      }
+      const uniqueDriverIds = [...new Set(driverIds)].filter((id) =>
+        mongoose.Types.ObjectId.isValid(id),
+      );
+      const fuelNumbers = (await Fuel.distinct('fuelNumber'))
+        .filter((value) => value != null && String(value).trim() !== '')
+        .map((value) => String(value))
+        .sort((a, b) => a.localeCompare(b));
+
+      if (driverIds.length > 0 && uniqueDriverIds.length === 0) {
+        return res.status(200).json({
+          message: 'All fuel logs retrieved',
+          count: 0,
+          fuelLogs: [],
+          fuelNumbers,
+          totals: { litres: 0, amount: 0, missingAmount: 0 },
+          meta: { currentPage: page, limit, total: 0, count: 0 },
+        });
+      }
+      if (uniqueDriverIds.length === 1) {
+        filter.driverId = uniqueDriverIds[0];
+      } else if (uniqueDriverIds.length > 1) {
+        filter.driverId = { $in: uniqueDriverIds };
+      }
+
+      const parseLocalDay = (value, endOfDay) => {
+        const match = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (!match) return null;
+        return new Date(
+          Number(match[1]),
+          Number(match[2]) - 1,
+          Number(match[3]),
+          endOfDay ? 23 : 0,
+          endOfDay ? 59 : 0,
+          endOfDay ? 59 : 0,
+          endOfDay ? 999 : 0,
+        );
+      };
+      if (req.query.startDate || req.query.endDate) {
+        filter.date = {};
+        const start = parseLocalDay(req.query.startDate, false);
+        const end = parseLocalDay(req.query.endDate, true);
+        if (start) filter.date.$gte = start;
+        if (end) filter.date.$lte = end;
+      }
+      if (req.query.fuelNumber) {
+        filter.fuelNumber = String(req.query.fuelNumber).trim();
+      }
+
+      const aggregateMatch = { ...filter };
+      if (typeof filter.driverId === 'string') {
+        aggregateMatch.driverId = new mongoose.Types.ObjectId(filter.driverId);
+      } else if (filter.driverId?.$in) {
+        aggregateMatch.driverId = {
+          $in: filter.driverId.$in.map((id) => new mongoose.Types.ObjectId(id)),
+        };
+      }
+
+      const [total, fuels, sums] = await Promise.all([
+        Fuel.countDocuments(filter),
+        Fuel.find(filter)
+          .sort({ time: -1 })
+          .skip(skip)
+          .limit(limit)
+          .populate({ path: 'dailySheetId', select: 'driverId date' })
+          .lean(),
+        Fuel.aggregate([
+          { $match: aggregateMatch },
+          {
+            $group: {
+              _id: null,
+              litres: { $sum: { $ifNull: ['$litres', 0] } },
+              amount: { $sum: { $ifNull: ['$amount', 0] } },
+              missingAmount: {
+                $sum: {
+                  $cond: [{ $or: [{ $eq: ['$amount', 0] }, { $eq: ['$amount', null] }] }, 1, 0],
+                },
+              },
+            },
+          },
+        ]),
+      ]);
 
       const fuelLogs = fuels.map((f) => ({
         _id: f._id,
@@ -515,12 +643,28 @@ const dailySheetController = {
         station: f.station,
         addedBy: f.addedBy,
         imageProof: f.imageProof,
+        truckId: f.truckId || null,
+        vanId: f.vanId || null,
+        truckName: f.truckName || null,
+        fuelNumber: f.fuelNumber || null,
       }));
 
       res.status(200).json({
         message: 'All fuel logs retrieved',
         count: fuelLogs.length,
         fuelLogs,
+        fuelNumbers,
+        totals: {
+          litres: sums[0]?.litres || 0,
+          amount: sums[0]?.amount || 0,
+          missingAmount: sums[0]?.missingAmount || 0,
+        },
+        meta: {
+          currentPage: page,
+          limit,
+          total,
+          count: fuelLogs.length,
+        },
       });
     } catch (error) {
       console.error(error);
