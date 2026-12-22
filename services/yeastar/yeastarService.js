@@ -348,4 +348,7 @@ module.exports = {
   findConfiguredExtension,
   dial,
   createSoftphoneSession,
+  yeastarRequest,
+  ensureAccessToken,
+  apiError,
 };
