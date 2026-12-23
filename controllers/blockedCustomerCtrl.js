@@ -22,6 +22,7 @@ const blockedCustomerCtrl = {
         phoneNumber: req.body.phoneNumber,
         phoneNumber2: req.body.phoneNumber2,
         collectionAddress: req.body.collectionAddress,
+        postcode: req.body.postcode,
       });
       if (!match) {
         return res.status(200).json({ blocked: false });

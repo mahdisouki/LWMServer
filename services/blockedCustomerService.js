@@ -35,13 +35,104 @@ function addressParts(address) {
   return cleaned.split(',').map((part) => part.trim()).filter(Boolean);
 }
 
+function addressPostcode(address) {
+  const pattern = new RegExp(UK_POSTCODE.source, 'gi');
+  const found = normalizeAddress(address).match(pattern);
+  return found ? found[found.length - 1].replace(/\s+/g, '') : '';
+}
+
+function addressKey(address) {
+  return addressParts(address).join(' ').replace(/\s+/g, ' ').trim();
+}
+
+const UNIT_LABEL = /\b(?:flat|apartment|apt|unit|room|studio|suite)\s*(?:\d+[a-z]?|[a-z])\b/g;
+const NUMBERED_STREET = /\b\d+[a-z]?\s+[a-z]{2,}/;
+const STREET_WORD = /\b(?:road|rd|street|st|lane|ln|avenue|ave|close|drive|way|place|gardens|crescent|terrace|grove|court|square|hill|mews|row|walk)$/;
+const STREET_TYPE = /^(?:road|rd|street|st|lane|ln|avenue|ave|close|drive|way|place|gardens|crescent|terrace|grove|court|square|hill|mews|row|walk)$/;
+
+function expandStreetAbbreviations(key) {
+  const tokens = key.split(' ').filter(Boolean);
+  return tokens.map((token, tokenIndex) => {
+    if (token === 'rd') return 'road';
+    if (token !== 'st') return token;
+
+    const following = tokens.slice(tokenIndex + 1);
+    const saintName = following.some((part) => STREET_TYPE.test(part) || /\d/.test(part));
+    if (saintName) return token;
+    return 'street';
+  }).join(' ');
+}
+
+const UNIT_WORD = /\b(?:flat|apartment|apt|unit|room|studio|suite)\b/;
+const BUILDING_WORD = /\b(?:house|lodge|building|tower|mansion|mansions|wharf|quay|court|point|apartments|block|residence|residences|hall|villa|cottage)\b/;
+
+function matchKey(address) {
+  return expandStreetAbbreviations(addressKey(address));
+}
+
+function extraAddsIdentity(extra) {
+  if (!extra) return false;
+  return /\d/.test(extra) || UNIT_WORD.test(extra) || BUILDING_WORD.test(extra);
+}
+
+function fullAddressesMatch(leftKey, rightKey) {
+  if (leftKey === rightKey) return true;
+
+  const shorter = leftKey.length <= rightKey.length ? leftKey : rightKey;
+  const longer = leftKey.length <= rightKey.length ? rightKey : leftKey;
+  if (!longer.startsWith(`${shorter} `)) return false;
+
+  const extra = longer.slice(shorter.length + 1);
+  return !extraAddsIdentity(extra);
+}
+
 function addressesMatch(leftAddress, rightAddress) {
-  const left = addressParts(leftAddress);
-  const right = addressParts(rightAddress);
-  if (!left.length || !right.length) return false;
-  const shorter = left.length <= right.length ? left : right;
-  const longer = left.length <= right.length ? right : left;
-  return shorter.every((part, index) => part === longer[index]);
+  const leftPostcode = addressPostcode(leftAddress);
+  const rightPostcode = addressPostcode(rightAddress);
+  if (!leftPostcode || !rightPostcode || leftPostcode !== rightPostcode) return false;
+
+  const left = matchKey(leftAddress);
+  const right = matchKey(rightAddress);
+  return Boolean(left) && Boolean(right) && fullAddressesMatch(left, right);
+}
+
+function hasStreet(address) {
+  return addressParts(address).some((part) => {
+    const withoutUnit = part.replace(UNIT_LABEL, ' ').trim();
+    return NUMBERED_STREET.test(withoutUnit) || STREET_WORD.test(withoutUnit);
+  });
+}
+
+const HOUSE_NUMBER = /\b\d+[a-z]?\b/;
+
+function addressRemainder(address) {
+  return addressKey(address)
+    .replace(new RegExp(UNIT_LABEL.source, 'gi'), ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hasBuildingOrHouse(address) {
+  const remainder = addressRemainder(address);
+  if (!remainder) return false;
+  return HOUSE_NUMBER.test(remainder) || /[a-z]{2,}/.test(remainder);
+}
+
+function hasUsableAddress(source, address) {
+  if (hasStreet(address)) return true;
+  const postcode = addressPostcode(address) || addressPostcode(source && source.postcode);
+  return Boolean(postcode) && hasBuildingOrHouse(address);
+}
+
+// A flat number alone is ignored. A street address is enough.
+// Without a street, a postcode plus a house number or building name is required.
+// The order's postcode field is added when the address text has no postcode.
+function fullAddress(source) {
+  const address = normalizeAddress(source && source.collectionAddress);
+  if (!hasUsableAddress(source, address)) return '';
+  if (addressPostcode(address)) return address;
+  const postcode = addressPostcode(source.postcode);
+  return postcode ? `${address}, ${postcode}` : address;
 }
 
 function identityFrom(source) {
@@ -51,7 +142,7 @@ function identityFrom(source) {
       .map(normalizeBlockPhone)
       .filter(Boolean),
   )];
-  const address = normalizeAddress(source && source.collectionAddress);
+  const address = fullAddress(source);
   return { email, phones, address };
 }
 
@@ -169,4 +260,7 @@ module.exports = {
   applyBlockedMatch,
   notifyAdminsBlockedCustomer,
   customerName,
+  addressesMatch,
+  fullAddress,
+  matchedOn,
 };

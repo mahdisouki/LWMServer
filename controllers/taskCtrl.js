@@ -4342,7 +4342,7 @@ const taskCtrl = {
       delete updates.blockedReason;
       delete updates.blockedCustomerId;
 
-      const identityFields = ['email', 'phoneNumber', 'phoneNumber2', 'collectionAddress'];
+      const identityFields = ['email', 'phoneNumber', 'phoneNumber2', 'collectionAddress', 'postcode'];
       const identityChanged = identityFields.some((field) =>
         Object.prototype.hasOwnProperty.call(updates, field),
       );
@@ -4354,6 +4354,7 @@ const taskCtrl = {
           phoneNumber2: updates.phoneNumber2 !== undefined ? updates.phoneNumber2 : oldTask.phoneNumber2,
           collectionAddress:
             updates.collectionAddress !== undefined ? updates.collectionAddress : oldTask.collectionAddress,
+          postcode: updates.postcode !== undefined ? updates.postcode : oldTask.postcode,
         };
         const blockedMatch = await findActiveBlock(nextIdentity);
         applyBlockedMatch(updates, blockedMatch);
