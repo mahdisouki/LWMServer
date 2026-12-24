@@ -86,11 +86,30 @@ async function searchYeastarRecordings({ startMs, endMs, peerNumber }) {
   return rows.filter((row) => recordingInvolvesCall(row, extension, peerNumber));
 }
 
-async function findYeastarRecording({ startMs, endMs, peerNumber }) {
-  let lastMatches = [];
+// Two calls with different call IDs are different calls, however close together.
+function belongsToOtherCall(doc, callId) {
+  return Boolean(callId && doc.callId && doc.callId !== callId);
+}
+
+// Drop PBX recordings already saved for another call to the same number.
+async function withoutOtherCallsRecordings(rows, callId) {
+  if (!rows.length || !callId) return rows;
+  const savedDocs = await YeastarCallRecording.find({
+    yeastarRecordingId: { $in: rows.map((row) => row.id) },
+  });
+  const takenIds = new Set(
+    savedDocs
+      .filter((doc) => belongsToOtherCall(doc, callId))
+      .map((doc) => Number(doc.yeastarRecordingId)),
+  );
+  return rows.filter((row) => !takenIds.has(Number(row.id)));
+}
+
+async function findYeastarRecording({ startMs, endMs, peerNumber, callId }) {
   for (let attempt = 1; attempt <= SEARCH_ATTEMPTS; attempt += 1) {
-    lastMatches = await searchYeastarRecordings({ startMs, endMs, peerNumber });
-    const match = pickClosestRecording(lastMatches, startMs);
+    const rows = await searchYeastarRecordings({ startMs, endMs, peerNumber });
+    const available = await withoutOtherCallsRecordings(rows, callId);
+    const match = pickClosestRecording(available, startMs);
     if (match) return match;
     if (attempt < SEARCH_ATTEMPTS) await sleep(SEARCH_RETRY_MS);
   }
@@ -123,7 +142,9 @@ async function findExistingLocalOrYeastar({ extension, peerNumber, startMs, call
     extension,
     startedAt: { $gte: from, $lte: to },
   }).sort({ startedAt: -1 });
-  return candidates.find((row) => numbersMatch(row.peerNumber, peerNumber)) || null;
+  return candidates.find(
+    (row) => numbersMatch(row.peerNumber, peerNumber) && !belongsToOtherCall(row, callId),
+  ) || null;
 }
 
 async function saveYeastarRecording({ match, extension, peerNumber, peerName, callId, startMs, endMs }) {
@@ -162,7 +183,7 @@ async function settleRecording(payload) {
   let match = null;
   let yeastarLookupError = null;
   try {
-    match = await findYeastarRecording({ startMs, endMs, peerNumber });
+    match = await findYeastarRecording({ startMs, endMs, peerNumber, callId });
   } catch (err) {
     // The call audio must not be lost just because the PBX lookup failed.
     yeastarLookupError = err.message || 'Yeastar recording lookup failed';

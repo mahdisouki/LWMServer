@@ -219,21 +219,20 @@ const initSocket = (server) => {
       // Notify once, then again every 24 hours until paid (null also matches
       // tasks without the field). Without this, every run re-notified every admin.
       const reminderDueBefore = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const unpaidTasks = await Task.find({
-        paymentMethod: 'online',
-        paymentStatus: 'Unpaid',
-        taskStatus: 'Completed',
-        updatedAt: { $lte: thirtyMinutesAgo },
+      const unpaidTasks = await Task.find().select('_id orderNumber').where({
         $or: [
           { unpaidOnlineAlertSentAt: null },
           { unpaidOnlineAlertSentAt: { $lte: reminderDueBefore } }
-        ]
-      }).select('_id orderNumber');
-      if (!unpaidTasks.length) return;
-
+        ],
+        paymentMethod: 'online',
+        paymentStatus: 'Unpaid',
+        taskStatus: 'Completed',
+        updatedAt: { $lte: thirtyMinutesAgo }
+      });
+      console.log(`Unpaid online tasks: ${unpaidTasks.length}`)
       // Get admin users
-      const adminUsers = await User.find({ roleType: 'Admin' }).select('_id');
-      console.log(`[Unpaid online tasks] Notifying ${adminUsers.length} admins about ${unpaidTasks.length} tasks`);
+      const adminUsers = await User.find({ roleType: 'Admin' });
+      console.log(`Admin users to notify: ${adminUsers.length}`)
       // Send notification to each admin
       for (const task of unpaidTasks) {
         const notificationMessage = `Task #${task.orderNumber} has been completed but payment is still pending`;
