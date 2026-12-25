@@ -10,6 +10,7 @@ const { emitNotificationToUser } = require('../socket');
 const {
   findActiveBlock,
   applyBlockedMatch,
+  recordBlockedOrder,
   notifyAdminsBlockedCustomer,
 } = require('../services/blockedCustomerService');
 
@@ -180,6 +181,9 @@ async function syncBrokerOrderToMainSystem({ order, lead, broker, actorName }) {
   applyBlockedMatch(task, blockedMatch);
 
   const savedTask = await task.save();
+  if (savedTask.blockedCustomer) {
+    await recordBlockedOrder(savedTask._id, savedTask.blockedCustomerId);
+  }
   await syncCancelledVanAssignment(savedTask);
 
   if (quotationId) {

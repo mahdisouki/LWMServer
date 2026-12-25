@@ -40,6 +40,7 @@ const { resolveTaskLocation } = require('../services/mapboxGeocodeService');
 const {
   findActiveBlock,
   applyBlockedMatch,
+  recordBlockedOrder,
   notifyAdminsBlockedCustomer,
 } = require('../services/blockedCustomerService');
 
@@ -711,6 +712,7 @@ async function createDirectLinkedAdditionalTaskFromItems({
   const childBlockedMatch = await findActiveBlock(childTask);
   if (applyBlockedMatch(childTask, childBlockedMatch)) {
     await childTask.save();
+    await recordBlockedOrder(childTask._id, childTask.blockedCustomerId);
     try {
       await notifyAdminsBlockedCustomer(childTask);
     } catch (notificationError) {
@@ -2307,6 +2309,9 @@ const taskCtrl = {
       if (claimedHoldId) {
         await bookingOffer.attachTask(claimedHoldId, savedTask._id);
       }
+      if (savedTask.blockedCustomer) {
+        await recordBlockedOrder(savedTask._id, savedTask.blockedCustomerId);
+      }
 
       try {
         const linkResult = await syncTaskQuotationLink(savedTask);
@@ -2609,7 +2614,7 @@ const taskCtrl = {
       const { data: tasks, meta } = await paginateQuery(
         Task,
         req.query,
-        ['paymentStatus', 'taskStatus', 'date', 'createdAt', 'orderNumber', 'quotationId', 'trafficSource'], // filters
+        ['paymentStatus', 'taskStatus', 'date', 'createdAt', 'orderNumber', 'quotationId', 'trafficSource', 'blockedCustomer'], // filters
         [
           'firstName',
           'lastName',
@@ -4375,6 +4380,10 @@ const taskCtrl = {
         { $set: updates },
         { new: true },
       );
+
+      if (identityChanged && updatedTask) {
+        await recordBlockedOrder(updatedTask._id, updatedTask.blockedCustomerId);
+      }
 
       if (notifyBlocked && updatedTask) {
         try {
