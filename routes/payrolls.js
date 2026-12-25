@@ -22,31 +22,31 @@ router.put('/payroll/:payrollId', isAuth, PayrollCtrl.updatePayrollRecord);
 router.get('/payroll/total', isAuth, PayrollCtrl.getTotalWorkedHoursAndSalaryForUser);
 
 // Get worked hours and salary for all users (Admin access)
-router.get('/payroll/all-users', isAuth, PayrollCtrl.getAllWorkedHoursAndSalaryForAllUsers);
+router.get('/payroll/all-users', isAuth, checkRole('Admin'), PayrollCtrl.getAllWorkedHoursAndSalaryForAllUsers);
 
 // Reset payroll for a specific user
-router.put('/payroll/reset/:userId', isAuth, PayrollCtrl.resetPayroll);
+router.put('/payroll/reset/:userId', isAuth, checkRole('Admin'), PayrollCtrl.resetPayroll);
 
 // Admin - Get all payroll records
-router.get('/payroll/admin/all',  PayrollCtrl.getAllPayrolls);
+router.get('/payroll/admin/all', isAuth, checkRole('Admin'), PayrollCtrl.getAllPayrolls);
 
 // Admin - Get payroll records for a specific user by user ID
-router.get('/payroll/admin/user/:userId',PayrollCtrl.getPayrollsByUserId);
+router.get('/payroll/admin/user/:userId', isAuth, checkRole('Admin'), PayrollCtrl.getPayrollsByUserId);
 
 // Admin - Update 
 // a payroll record for a user by payroll ID
-router.put('/payroll/admin/update/:payrollId', isAuth, PayrollCtrl.updatePayrollAdmin);
+router.put('/payroll/admin/update/:payrollId', isAuth, checkRole('Admin'), PayrollCtrl.updatePayrollAdmin);
 
 // Admin - Create a payroll record for a user
-router.post('/payroll/admin/create', isAuth, PayrollCtrl.createPayrollAdmin);
+router.post('/payroll/admin/create', isAuth, checkRole('Admin'), PayrollCtrl.createPayrollAdmin);
 
 // Admin - Delete a payroll record for a user by payroll ID
-router.delete('/payroll/admin/delete/:payrollId', isAuth, PayrollCtrl.deletePayroll);
+router.delete('/payroll/admin/delete/:payrollId', isAuth, checkRole('Admin'), PayrollCtrl.deletePayroll);
 
 // Mark payroll as paid
-router.put('/payroll/mark-paid/:payrollId', isAuth, PayrollCtrl.markPayrollAsPaid);
-router.get('/payroll/topExtra', PayrollCtrl.getTopExtraHoursThisWeek);
-router.get('/payroll/topExtraMonth', PayrollCtrl.getTopExtraHoursThisMonth);
+router.put('/payroll/mark-paid/:payrollId', isAuth, checkRole('Admin'), PayrollCtrl.markPayrollAsPaid);
+router.get('/payroll/topExtra', isAuth, checkRole('Admin'), PayrollCtrl.getTopExtraHoursThisWeek);
+router.get('/payroll/topExtraMonth', isAuth, checkRole('Admin'), PayrollCtrl.getTopExtraHoursThisMonth);
 
 // Admin — process driver end-shift requests (incomplete jobs flow)
 router.put(
