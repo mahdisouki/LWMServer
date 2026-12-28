@@ -63,27 +63,8 @@ function expandStreetAbbreviations(key) {
   }).join(' ');
 }
 
-const UNIT_WORD = /\b(?:flat|apartment|apt|unit|room|studio|suite)\b/;
-const BUILDING_WORD = /\b(?:house|lodge|building|tower|mansion|mansions|wharf|quay|court|point|apartments|block|residence|residences|hall|villa|cottage)\b/;
-
 function matchKey(address) {
   return expandStreetAbbreviations(addressKey(address));
-}
-
-function extraAddsIdentity(extra) {
-  if (!extra) return false;
-  return /\d/.test(extra) || UNIT_WORD.test(extra) || BUILDING_WORD.test(extra);
-}
-
-function fullAddressesMatch(leftKey, rightKey) {
-  if (leftKey === rightKey) return true;
-
-  const shorter = leftKey.length <= rightKey.length ? leftKey : rightKey;
-  const longer = leftKey.length <= rightKey.length ? rightKey : leftKey;
-  if (!longer.startsWith(`${shorter} `)) return false;
-
-  const extra = longer.slice(shorter.length + 1);
-  return !extraAddsIdentity(extra);
 }
 
 function addressesMatch(leftAddress, rightAddress) {
@@ -93,7 +74,7 @@ function addressesMatch(leftAddress, rightAddress) {
 
   const left = matchKey(leftAddress);
   const right = matchKey(rightAddress);
-  return Boolean(left) && Boolean(right) && fullAddressesMatch(left, right);
+  return Boolean(left) && left === right;
 }
 
 function hasStreet(address) {
@@ -150,12 +131,27 @@ function hasIdentity(identity) {
   return Boolean(identity.email || identity.phones.length || identity.address);
 }
 
+// Blocks saved before the lists existed only have the single email and address fields.
+function blockEmails(block) {
+  return [...new Set([block.email, ...(block.emails || [])].filter(Boolean))];
+}
+
+function blockAddresses(block) {
+  return [...new Set(
+    [block.collectionAddressNormalized, ...(block.collectionAddresses || [])].filter(Boolean),
+  )];
+}
+
 function matchQuery(identity) {
   const ors = [];
-  if (identity.email) ors.push({ email: identity.email, active: true });
+  if (identity.email) {
+    ors.push({ email: identity.email, active: true });
+    ors.push({ emails: identity.email, active: true });
+  }
   if (identity.phones.length) ors.push({ phones: { $in: identity.phones }, active: true });
   if (identity.address) {
     ors.push({ collectionAddressNormalized: identity.address, active: true });
+    ors.push({ collectionAddresses: identity.address, active: true });
   }
   if (!ors.length) return null;
   return { $or: ors };
@@ -163,10 +159,10 @@ function matchQuery(identity) {
 
 function matchedOn(identity, block) {
   const labels = [];
-  if (identity.email && block.email === identity.email) labels.push('email');
+  if (identity.email && blockEmails(block).includes(identity.email)) labels.push('email');
   const storedPhones = Array.isArray(block.phones) ? block.phones : [];
   if (identity.phones.some((phone) => storedPhones.includes(phone))) labels.push('phone');
-  if (identity.address && addressesMatch(identity.address, block.collectionAddressNormalized)) {
+  if (identity.address && blockAddresses(block).some((stored) => addressesMatch(identity.address, stored))) {
     labels.push('collection address');
   }
   return labels;
@@ -189,9 +185,14 @@ async function findAddressBlock(address) {
   if (!address) return null;
   const candidates = await BlockedCustomer.find({
     active: true,
-    collectionAddressNormalized: { $nin: ['', null] },
+    $or: [
+      { collectionAddressNormalized: { $nin: ['', null] } },
+      { 'collectionAddresses.0': { $exists: true } },
+    ],
   });
-  return candidates.find((candidate) => addressesMatch(address, candidate.collectionAddressNormalized)) || null;
+  return candidates.find((candidate) =>
+    blockAddresses(candidate).some((stored) => addressesMatch(address, stored)),
+  ) || null;
 }
 
 async function findActiveBlock(source) {
@@ -218,6 +219,28 @@ function applyBlockedMatch(target, match) {
   target.blockedReason = match.block.reason || '';
   target.blockedCustomerId = match.block._id;
   return match;
+}
+
+/**
+ * Keeps an order listed under the block it matches, and only that active block.
+ * Unblocked records keep their list as history. Never throws: the order is already saved.
+ */
+async function recordBlockedOrder(taskId, blockId) {
+  try {
+    await BlockedCustomer.updateMany(
+      { blockedOrders: taskId, active: true, _id: { $ne: blockId || null } },
+      { $pull: { blockedOrders: taskId } },
+    );
+    if (!blockId) return null;
+    return await BlockedCustomer.findByIdAndUpdate(
+      blockId,
+      { $addToSet: { blockedOrders: taskId } },
+      { new: true },
+    );
+  } catch (error) {
+    console.error('Error recording blocked order:', error);
+    return null;
+  }
 }
 
 async function notifyAdminsBlockedCustomer(task) {
@@ -255,9 +278,13 @@ async function notifyAdminsBlockedCustomer(task) {
 module.exports = {
   identityFrom,
   hasIdentity,
+  blockEmails,
+  blockAddresses,
+  matchQuery,
   labelsFromIdentity,
   findActiveBlock,
   applyBlockedMatch,
+  recordBlockedOrder,
   notifyAdminsBlockedCustomer,
   customerName,
   addressesMatch,

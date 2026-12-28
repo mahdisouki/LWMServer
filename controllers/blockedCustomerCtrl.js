@@ -4,14 +4,18 @@ const loggingService = require('../services/loggingService');
 const {
   identityFrom,
   hasIdentity,
+  blockEmails,
+  blockAddresses,
+  matchQuery,
   labelsFromIdentity,
   customerName,
   findActiveBlock,
+  recordBlockedOrder,
 } = require('../services/blockedCustomerService');
 const { syncCancelledVanAssignment } = require('../services/cancelledVanAssignment');
 
-function uniquePhones(phones) {
-  return [...new Set((phones || []).filter(Boolean))];
+function uniqueValues(values) {
+  return [...new Set((values || []).filter(Boolean))];
 }
 
 const blockedCustomerCtrl = {
@@ -51,8 +55,10 @@ const blockedCustomerCtrl = {
       const pattern = new RegExp(keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       filter.$or = [
         { email: pattern },
+        { emails: pattern },
         { customerName: pattern },
         { collectionAddressNormalized: pattern },
+        { collectionAddresses: pattern },
         { phones: pattern },
         { reason: pattern },
       ];
@@ -86,20 +92,16 @@ const blockedCustomerCtrl = {
       });
     }
 
-    const ors = [];
-    if (identity.email) ors.push({ email: identity.email, active: true });
-    if (identity.phones.length) ors.push({ phones: { $in: identity.phones }, active: true });
-    if (identity.address) {
-      ors.push({ collectionAddressNormalized: identity.address, active: true });
-    }
-    const matches = await BlockedCustomer.find({ $or: ors }).sort({ createdAt: 1 });
+    const matches = await BlockedCustomer.find(matchQuery(identity)).sort({ createdAt: 1 });
 
     let block = matches[0] || null;
     if (!block) {
       block = await BlockedCustomer.create({
         email: identity.email,
+        emails: uniqueValues([identity.email]),
         phones: identity.phones,
         collectionAddressNormalized: identity.address,
+        collectionAddresses: uniqueValues([identity.address]),
         customerName: customerName(task),
         reason,
         blockedBy: req.user._id,
@@ -107,19 +109,28 @@ const blockedCustomerCtrl = {
         active: true,
       });
     } else {
-      if (identity.email) block.email = identity.email;
-      if (identity.address) block.collectionAddressNormalized = identity.address;
-      block.phones = uniquePhones([...(block.phones || []), ...identity.phones]);
+      block.emails = uniqueValues([...blockEmails(block), identity.email]);
+      block.collectionAddresses = uniqueValues([...blockAddresses(block), identity.address]);
+      if (!block.email) block.email = identity.email;
+      if (!block.collectionAddressNormalized) block.collectionAddressNormalized = identity.address;
+      block.phones = uniqueValues([...(block.phones || []), ...identity.phones]);
       block.customerName = customerName(task);
       block.reason = reason;
       block.blockedBy = req.user._id;
       block.sourceTaskId = task._id;
       for (const extra of matches.slice(1)) {
+        block.emails = uniqueValues([...block.emails, ...blockEmails(extra)]);
+        block.collectionAddresses = uniqueValues([
+          ...block.collectionAddresses,
+          ...blockAddresses(extra),
+        ]);
         if (extra.email && !block.email) block.email = extra.email;
         if (extra.collectionAddressNormalized && !block.collectionAddressNormalized) {
           block.collectionAddressNormalized = extra.collectionAddressNormalized;
         }
-        block.phones = uniquePhones([...(block.phones || []), ...(extra.phones || [])]);
+        block.phones = uniqueValues([...(block.phones || []), ...(extra.phones || [])]);
+        block.blockedOrders.addToSet(...extra.blockedOrders);
+        extra.blockedOrders = [];
         extra.active = false;
         extra.unblockedBy = req.user._id;
         extra.unblockedAt = new Date();
@@ -137,6 +148,7 @@ const blockedCustomerCtrl = {
     task.blockedReason = reason;
     task.blockedCustomerId = block._id;
     await task.save();
+    block = (await recordBlockedOrder(task._id, block._id)) || block;
     await syncCancelledVanAssignment(task);
 
     await loggingService.createLog({
