@@ -116,7 +116,7 @@ async function upsertContactOwner({
   return EmailContactOwner.findOneAndUpdate(
     { mailboxEmail, contactEmail },
     { $set },
-    { upsert: true, new: true }
+    { upsert: true, new: true },
   );
 }
 
@@ -167,7 +167,7 @@ async function notifyAssigned(adminId, plain) {
         threadId: plain.threadId,
         mailboxEmail: plain.mailboxEmail,
         assignmentId: String(plain._id),
-      }
+      },
     );
   } catch (e) {
     console.warn('[Gmail Assignment] notify failed:', e.message);
@@ -213,7 +213,10 @@ async function assignIncomingMessages({
   for (const message of messages) {
     const threadId = resolveGmailThreadId(message);
     if (!threadId) {
-      skipped.push({ messageId: message.id, reason: 'missing_gmail_thread_id' });
+      skipped.push({
+        messageId: message.id,
+        reason: 'missing_gmail_thread_id',
+      });
       continue;
     }
     if (seenThreads.has(threadId)) {
@@ -426,7 +429,11 @@ async function rebalanceAssignmentsAmongActiveAdmins() {
 
       // Temporarily free this thread from the previous assignee so least-load
       // sees the post-move world (avoids pinning everything to one person).
-      if (!wasQueued && previousAssignee && loadByAdminId.has(previousAssignee)) {
+      if (
+        !wasQueued &&
+        previousAssignee &&
+        loadByAdminId.has(previousAssignee)
+      ) {
         loadByAdminId.set(
           previousAssignee,
           Math.max(0, (loadByAdminId.get(previousAssignee) || 0) - 1),
@@ -441,7 +448,11 @@ async function rebalanceAssignmentsAmongActiveAdmins() {
         preferSticky: true,
       });
       if (!adminId) {
-        if (!wasQueued && previousAssignee && loadByAdminId.has(previousAssignee)) {
+        if (
+          !wasQueued &&
+          previousAssignee &&
+          loadByAdminId.has(previousAssignee)
+        ) {
           loadByAdminId.set(
             previousAssignee,
             (loadByAdminId.get(previousAssignee) || 0) + 1,
@@ -471,7 +482,7 @@ async function rebalanceAssignmentsAmongActiveAdmins() {
   }
 
   console.log(
-    `[Gmail Assignment] Rebalanced ${moved} thread(s) across ${activeAdminIds.length} active admin(s)`
+    `[Gmail Assignment] Rebalanced ${moved} thread(s) across ${activeAdminIds.length} active admin(s)`,
   );
   return { moved, activeCount: activeAdminIds.length };
 }
@@ -500,13 +511,16 @@ async function listMyInboxMessages({
 }) {
   const ThreadClassification = require('../models/ThreadClassification');
   const { getGmailAuth } = require('./gmailAuthHelper');
+  const { getMessageMetas } = require('./gmailMessageMetaCache');
 
   const filter = {
     assignedTo,
     status: { $in: ['open', 'flagged', 'queued'] },
   };
 
-  const aiSlug = String(aiCategory || '').trim().toLowerCase();
+  const aiSlug = String(aiCategory || '')
+    .trim()
+    .toLowerCase();
   if (aiSlug) {
     const classified = await ThreadClassification.find({ aiCategory: aiSlug })
       .select('threadId')
@@ -553,7 +567,7 @@ async function listMyInboxMessages({
       threadId: { $in: threadIds },
     })
       .select(
-        'threadId aiCategory labelIds threadMessageCount date internalDate from subject snippet'
+        'threadId aiCategory labelIds threadMessageCount date internalDate from subject snippet',
       )
       .lean();
     classMap = new Map(classDocs.map((d) => [d.threadId, d]));
@@ -569,46 +583,43 @@ async function listMyInboxMessages({
   } catch (err) {
     console.warn(
       '[Gmail Assignment] My inbox Gmail hydrate skipped:',
-      err.message
+      err.message,
     );
   }
 
-  async function fetchMeta(messageId) {
-    if (!gmail || !messageId) return null;
+  // Rows Gmail cannot provide fall back to the copy saved on the assignment.
+  const metaById = new Map();
+  if (gmail) {
+    const messageIds = [
+      ...new Set(docs.map((d) => d.latestMessageId).filter(Boolean)),
+    ];
+    let failed = 0;
     try {
-      const res = await gmail.users.messages.get({
-        userId: 'me',
-        id: messageId,
-        format: 'metadata',
-        metadataHeaders: ['From', 'To', 'Subject', 'Date', 'Cc'],
+      const metas = await getMessageMetas(authAdminId, gmail, messageIds, {
+        onError: () => {
+          failed += 1;
+          return null;
+        },
       });
-      const data = res.data;
-      const headers = data.payload?.headers || [];
-      const getH = (name) =>
-        headers.find((h) => h.name.toLowerCase() === name.toLowerCase())
-          ?.value || '';
-      return {
-        id: data.id,
-        threadId: data.threadId,
-        snippet: data.snippet || '',
-        labelIds: data.labelIds || [],
-        internalDate:
-          data.internalDate != null ? String(data.internalDate) : '',
-        from: getH('From'),
-        to: getH('To'),
-        cc: getH('Cc'),
-        subject: getH('Subject') || '(no subject)',
-        date: getH('Date') || '',
-      };
-    } catch {
-      return null;
+      messageIds.forEach((id, i) => metaById.set(id, metas[i]));
+    } catch (err) {
+      failed = messageIds.length;
+      console.warn(
+        '[Gmail Assignment] My inbox Gmail sync failed:',
+        err.message,
+      );
+    }
+    if (failed) {
+      console.warn(
+        `[Gmail Assignment] My inbox: ${failed}/${messageIds.length} message(s) shown from the saved copy`,
+      );
     }
   }
 
   const messages = [];
   for (const doc of docs) {
     const cls = classMap.get(doc.threadId);
-    const meta = await fetchMeta(doc.latestMessageId);
+    const meta = metaById.get(doc.latestMessageId) || null;
 
     const labelIds = Array.isArray(meta?.labelIds)
       ? [...meta.labelIds]
@@ -714,7 +725,10 @@ async function claimStickyOnEngagement({
     '';
 
   if (!normalizedMailbox || !contact) {
-    return { sticky: null, assignment: assignment ? assignment.toObject() : null };
+    return {
+      sticky: null,
+      assignment: assignment ? assignment.toObject() : null,
+    };
   }
 
   const sticky = await upsertContactOwner({
@@ -751,12 +765,12 @@ async function removeAssignmentsForGmailRemoval({
 } = {}) {
   const tids = [
     ...new Set(
-      (threadIds || []).map((id) => String(id || '').trim()).filter(Boolean)
+      (threadIds || []).map((id) => String(id || '').trim()).filter(Boolean),
     ),
   ];
   const mids = [
     ...new Set(
-      (messageIds || []).map((id) => String(id || '').trim()).filter(Boolean)
+      (messageIds || []).map((id) => String(id || '').trim()).filter(Boolean),
     ),
   ];
   if (!tids.length && !mids.length) return { removed: 0 };
@@ -790,7 +804,9 @@ async function removeAssignmentsForGmailRemoval({
 
 async function listAdminsWithPresence() {
   const admins = await Admin.find({})
-    .select(`${ADMIN_SELECT} inboxAssignmentActive inboxAssignmentLastActivityAt`)
+    .select(
+      `${ADMIN_SELECT} inboxAssignmentActive inboxAssignmentLastActivityAt`,
+    )
     .lean();
   return admins.map((admin) => ({
     ...admin,
@@ -821,8 +837,14 @@ async function setAssignmentActiveForAdmin(adminId, active, options = {}) {
     inboxAssignmentActive: Boolean(active),
     ...(active ? { inboxAssignmentLastActivityAt: now } : {}),
   };
-  const admin = await Admin.findByIdAndUpdate(adminId, { $set: update }, { new: true })
-    .select(`${ADMIN_SELECT} inboxAssignmentActive inboxAssignmentLastActivityAt`)
+  const admin = await Admin.findByIdAndUpdate(
+    adminId,
+    { $set: update },
+    { new: true },
+  )
+    .select(
+      `${ADMIN_SELECT} inboxAssignmentActive inboxAssignmentLastActivityAt`,
+    )
     .lean();
   if (!admin) {
     const err = new Error('Admin not found');
@@ -842,7 +864,10 @@ async function setAssignmentActiveForAdmin(adminId, active, options = {}) {
   if (!options.skipRebalance) {
     setImmediate(() => {
       rebalanceAssignmentsAmongActiveAdmins().catch((err) => {
-        console.warn('[Gmail Assignment] rebalance after active toggle failed:', err.message);
+        console.warn(
+          '[Gmail Assignment] rebalance after active toggle failed:',
+          err.message,
+        );
       });
     });
   }
@@ -872,7 +897,7 @@ async function deactivateIdleAssignmentAdmins() {
         { inboxAssignmentLastActivityAt: { $exists: false } },
       ],
     },
-    { $set: { inboxAssignmentLastActivityAt: now } }
+    { $set: { inboxAssignmentLastActivityAt: now } },
   );
 
   const cutoff = new Date(now.getTime() - ASSIGNMENT_IDLE_MS);
@@ -886,12 +911,14 @@ async function deactivateIdleAssignmentAdmins() {
   if (!stale.length) return { deactivated: 0 };
 
   for (const admin of stale) {
-    await setAssignmentActiveForAdmin(admin._id, false, { skipRebalance: true });
+    await setAssignmentActiveForAdmin(admin._id, false, {
+      skipRebalance: true,
+    });
   }
 
   await rebalanceAssignmentsAmongActiveAdmins();
   console.log(
-    `[Gmail Assignment] Deactivated ${stale.length} admin(s) after ${ASSIGNMENT_IDLE_MS / 60000} min idle`
+    `[Gmail Assignment] Deactivated ${stale.length} admin(s) after ${ASSIGNMENT_IDLE_MS / 60000} min idle`,
   );
   return { deactivated: stale.length };
 }
@@ -918,7 +945,7 @@ async function reassignThread({
   note = '',
 }) {
   const target = await Admin.findById(toAdminId).select(
-    `${ADMIN_SELECT} inboxAssignmentActive`
+    `${ADMIN_SELECT} inboxAssignmentActive`,
   );
   if (!target) {
     const err = new Error('Target admin not found');

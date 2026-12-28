@@ -13,6 +13,18 @@ const fuelSchema = new Schema(
       ref: 'DailySheet',
       required: false,
     },
+    truckId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Truck',
+      required: false,
+    },
+    vanId: {
+      type: Schema.Types.ObjectId,
+      ref: 'Van',
+      required: false,
+    },
+    truckName: { type: String },
+    fuelNumber: { type: String },
     amount: { type: Number, required: true },
     litres: { type: Number },
     time: { type: Date, default: Date.now },

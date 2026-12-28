@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const DailySheet = require('../models/DailySheet');
 const Expense = require('../models/Expense');
 const Payroll = require('../models/Payroll');
@@ -165,14 +166,57 @@ const expenseController = {
                 filter.linkedToDailySheet = isLinked;
             }
 
-            const expenses = await Expense.find(filter)
+            const paginate = req.query.page !== undefined || req.query.limit !== undefined;
+            const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+
+            let expenseQuery = Expense.find(filter)
                 .sort({ date: -1, time: -1 })
                 .populate('dailySheetId')
                 .populate('reimbursementTargetPayrollId', 'startTime status');
+            if (paginate) {
+                expenseQuery = expenseQuery.skip((page - 1) * limit).limit(limit);
+            }
+
+            const expenses = await expenseQuery;
+            const total = paginate ? await Expense.countDocuments(filter) : expenses.length;
+
+            let totals;
+            if (paginate) {
+                const aggregateMatch = { ...filter };
+                if (
+                    typeof filter.driverId === 'string' &&
+                    mongoose.Types.ObjectId.isValid(filter.driverId)
+                ) {
+                    aggregateMatch.driverId = new mongoose.Types.ObjectId(filter.driverId);
+                }
+                const sums = await Expense.aggregate([
+                    { $match: aggregateMatch },
+                    {
+                        $group: {
+                            _id: null,
+                            amount: { $sum: { $ifNull: ['$amount', 0] } },
+                        },
+                    },
+                ]);
+                totals = { amount: sums[0]?.amount || 0 };
+            }
+
             res.status(200).json({
                 message: 'Expenses retrieved successfully',
                 count: expenses.length,
                 expenses,
+                ...(paginate
+                    ? {
+                          totals,
+                          meta: {
+                              currentPage: page,
+                              limit,
+                              total,
+                              count: expenses.length,
+                          },
+                      }
+                    : {}),
             });
         } catch (error) {
             console.error('Error fetching expenses:', error);

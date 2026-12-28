@@ -255,6 +255,12 @@ const taskSchema = new Schema(
     followUp: { type: String, default: '', trim: true },
     industry: { type: String, default: '', trim: true },
     call: { type: Boolean, default: false },
+    /** Admin tick in the business emails list. Cron sends the thank-you once this is on. */
+    businessThankYou: { type: Boolean, default: false },
+    /** The order the admin actually ticked; its details are used in the email. */
+    businessThankYouPicked: { type: Boolean, default: false },
+    businessThankYouSent: { type: Boolean, default: false },
+    businessThankYouSentAt: { type: Date },
     additionalNotes: { type: String, required: false },
     privateNotes: { type: String },
     itemDescription: { type: String, required: false },
@@ -270,6 +276,10 @@ const taskSchema = new Schema(
     customerNotPresent: { type: Boolean, default: false }, // Driver can tick if customer is not present
     repeatCustomer: { type: Number, default: 0 },
     reviewRequestSent: { type: Boolean, default: false },
+    // Last time cron/checkUnpaidJobs notified about this unpaid job (re-notifies every 24h until paid).
+    unpaidAlertSentAt: { type: Date, default: null },
+    // Last time socket.js checkUnpaidOnlineTasks notified admins (re-notifies every 24h until paid).
+    unpaidOnlineAlertSentAt: { type: Date, default: null },
     preventReviewEmail: { type: Boolean, default: false }, // Prevent sending review email for this task
     wasteTransferNoteSent: { type: Boolean, default: false },
     retargetingEmailSent: { type: Boolean, default: false }, // Track if retargeting email was sent
@@ -674,6 +684,11 @@ taskSchema.index({ paymentStatus: 1, taskStatus: 1 });
 taskSchema.index({ date: 1, createdAt: -1 });
 taskSchema.index({ taskStatus: 1, paymentStatus: 1, finishDate: 1 });
 taskSchema.index({ isBusinessEmail: 1, createdAt: -1 });
+taskSchema.index({
+  isBusinessEmail: 1,
+  businessThankYou: 1,
+  businessThankYouSent: 1,
+});
 
 taskSchema.index({ trafficSource: 1, createdAt: -1 });
 taskSchema.index({ subsource: 1, createdAt: -1 });
@@ -685,6 +700,8 @@ taskSchema.index({ createdByType: 1, paymentStatus: 1, createdAt: -1, trafficSou
 taskSchema.index({ quotationId: 1, createdAt: 1, paymentStatus: 1 });
 // Narrows the privateNotes regex scan in repeatCustomerSync to MigrationScript rows.
 taskSchema.index({ createdBy: 1 });
+// Email lookups (payment-link retries, business thank-you claim).
+taskSchema.index({ email: 1, createdAt: -1 });
 
 const Task = mongoose.model("Task", taskSchema);
 module.exports = Task;

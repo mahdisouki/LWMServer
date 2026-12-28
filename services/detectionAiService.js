@@ -1,3 +1,4 @@
+const util = require('util');
 const axios = require('axios');
 const FormData = require('form-data');
 const {
@@ -14,6 +15,9 @@ const DETECTION_AI_TIMEOUT_MS =
 
 const DETECTION_AI_CONFIDENCE_THRESHOLD =
   Number(process.env.DETECTION_AI_CONFIDENCE_THRESHOLD);
+
+/** Photos processed at the same time. */
+const DETECTION_CONCURRENCY = 3;
 
 const VIDEO_URL_RE =
   /\.(mp4|mov|avi|mkv|webm|flv|wmv)(?:$|\?)/i;
@@ -236,6 +240,70 @@ async function downloadImageFromUrl(url) {
   return { buffer, mimeType, filename };
 }
 
+/** Run async jobs a few at a time; results keep the order of the jobs. */
+async function runLimited(jobs, limit) {
+  const results = new Array(jobs.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const index = next++;
+      results[index] = await jobs[index]();
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, jobs.length) }, worker)
+  );
+  return results;
+}
+
+/** One Gmail attachment. Null when it is empty; a failure is kept in the log. */
+async function detectAttachment(adminId, messageId, photo) {
+  const log = { source: 'attachment', filename: photo.filename };
+  try {
+    const buffer = await downloadAttachmentBuffer(
+      adminId,
+      messageId,
+      photo.attachmentId
+    );
+    if (!buffer?.length) return null;
+
+    const { labels, detections } = await detectItemsInImageBuffer(
+      buffer,
+      photo.filename,
+      photo.mimeType
+    );
+    const imageMeta = {
+      messageId,
+      attachmentId: photo.attachmentId,
+      filename: photo.filename,
+      imageUrl: attachmentDownloadUrl(messageId, photo.attachmentId),
+    };
+    return { labels, detections, imageMeta, log: { ...log, detections } };
+  } catch (err) {
+    return { log: { ...log, error: err.response?.data || err.message } };
+  }
+}
+
+/** One "View Image" link. Null when it is empty or not an image. */
+async function detectUploadedUrl(messageId, url) {
+  const log = { source: 'viewImageLink', url };
+  try {
+    const { buffer, mimeType, filename } = await downloadImageFromUrl(url);
+    if (!buffer?.length) return null;
+    if (!String(mimeType).toLowerCase().startsWith('image/')) return null;
+
+    const { labels, detections } = await detectItemsInImageBuffer(
+      buffer,
+      filename,
+      mimeType
+    );
+    const imageMeta = { messageId, attachmentId: null, filename, imageUrl: url };
+    return { labels, detections, imageMeta, log: { ...log, filename, detections } };
+  } catch (err) {
+    return { log: { ...log, error: err.response?.data || err.message } };
+  }
+}
+
 /**
  * Run detection on:
  * 1) Gmail MIME image attachments
@@ -265,107 +333,38 @@ async function detectItemsFromGmailMessage(adminId, gmailMessage) {
     return empty;
   }
 
+  const jobs = [
+    ...photos.map((photo) => () => detectAttachment(adminId, messageId, photo)),
+    ...uploadedUrls.map((url) => () => detectUploadedUrl(messageId, url)),
+  ];
+  const results = (await runLimited(jobs, DETECTION_CONCURRENCY)).filter(Boolean);
+
+  // Results keep the photo order, so quantities and first imageUrl stay the same.
   const countMap = new Map();
   const visionItems = [];
-  const imageResults = [];
-
-  for (const photo of photos) {
-    const imageMeta = {
-      messageId,
-      attachmentId: photo.attachmentId,
-      filename: photo.filename,
-      imageUrl: attachmentDownloadUrl(messageId, photo.attachmentId),
-    };
-
-    try {
-      const buffer = await downloadAttachmentBuffer(
-        adminId,
-        messageId,
-        photo.attachmentId
-      );
-      if (!buffer?.length) {
-        continue;
-      }
-
-      const result = await detectItemsInImageBuffer(
-        buffer,
-        photo.filename,
-        photo.mimeType
-      );
-      addLabelsToCountMap(countMap, result.labels);
-
-      for (const det of result.detections || []) {
-        if (!det.accepted) continue;
-        const row = visionItemFromDetection(det, imageMeta);
-        if (row) visionItems.push(row);
-      }
-
-      imageResults.push({
-        source: 'attachment',
-        filename: photo.filename,
-        detections: result.detections,
-      });
-    } catch (err) {
-      imageResults.push({
-        source: 'attachment',
-        filename: photo.filename,
-        error: err.response?.data || err.message,
-      });
+  for (const { labels: found, detections, imageMeta } of results) {
+    addLabelsToCountMap(countMap, found || []);
+    for (const det of detections || []) {
+      if (!det.accepted) continue;
+      const row = visionItemFromDetection(det, imageMeta);
+      if (row) visionItems.push(row);
     }
   }
-
-  for (const url of uploadedUrls) {
-    const imageMeta = {
-      messageId,
-      attachmentId: null,
-      filename: null,
-      imageUrl: url,
-    };
-
-    try {
-      const { buffer, mimeType, filename } = await downloadImageFromUrl(url);
-      if (!buffer?.length) {
-        continue;
-      }
-      if (!String(mimeType).toLowerCase().startsWith('image/')) {
-        continue;
-      }
-
-      imageMeta.filename = filename;
-
-      const result = await detectItemsInImageBuffer(buffer, filename, mimeType);
-      addLabelsToCountMap(countMap, result.labels);
-
-      for (const det of result.detections || []) {
-        if (!det.accepted) continue;
-        const row = visionItemFromDetection(det, imageMeta);
-        if (row) visionItems.push(row);
-      }
-
-      imageResults.push({
-        source: 'viewImageLink',
-        filename,
-        url,
-        detections: result.detections,
-      });
-    } catch (err) {
-      imageResults.push({
-        source: 'viewImageLink',
-        url,
-        error: err.response?.data || err.message,
-      });
-    }
-  }
+  const imageResults = results.map((r) => r.log);
 
   const items = countMapToItems(countMap);
   const labels = items.map((item) => item.name);
   const uniqueVisionItems = dedupeVisionItems(visionItems);
 
-  console.log('[Detection AI]', {
+  const logDetails = {
     messageId,
     threshold: DETECTION_AI_CONFIDENCE_THRESHOLD,
     images: imageResults,
-  });
+  };
+  console.log(
+    '[Detection AI]',
+    util.inspect(logDetails, { depth: null, maxArrayLength: null })
+  );
 
   return { labels, items, visionItems: uniqueVisionItems, imageCount };
 }

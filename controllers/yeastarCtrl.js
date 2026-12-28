@@ -1,4 +1,5 @@
 const yeastar = require('../services/yeastar/yeastarService');
+const yeastarRecordings = require('../services/yeastar/yeastarRecordingService');
 
 function handleError(res, err, fallback = 'Yeastar error') {
   const status = err.status || err.statusCode || 500;
@@ -74,5 +75,58 @@ exports.dial = async (req, res) => {
     return res.json({ success: true, call });
   } catch (err) {
     return handleError(res, err);
+  }
+};
+
+exports.listRecordings = async (req, res) => {
+  try {
+    const recordings = await yeastarRecordings.listRecordings(req.query?.limit);
+    return res.json({ success: true, recordings });
+  } catch (err) {
+    return handleError(res, err, 'Failed to list recordings');
+  }
+};
+
+exports.settleRecording = async (req, res) => {
+  try {
+    const result = await yeastarRecordings.settleRecording(req.body || {});
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return handleError(res, err, 'Failed to settle recording');
+  }
+};
+
+exports.uploadLocalRecording = async (req, res) => {
+  try {
+    const recording = await yeastarRecordings.saveLocalRecording({
+      file: req.file,
+      peerNumber: req.body?.peerNumber,
+      peerName: req.body?.peerName,
+      callId: req.body?.callId,
+      startedAt: req.body?.startedAt,
+      endedAt: req.body?.endedAt,
+    });
+    return res.json({ success: true, recording });
+  } catch (err) {
+    return handleError(res, err, 'Failed to save local recording');
+  }
+};
+
+exports.streamRecording = async (req, res) => {
+  try {
+    const audio = await yeastarRecordings.openRecordingAudio(req.params.id);
+    res.setHeader('Content-Type', audio.contentType);
+    res.setHeader('Content-Disposition', `inline; filename="${audio.fileName}"`);
+    audio.stream.on('error', (streamError) => {
+      console.error('[Yeastar]', streamError.message);
+      if (!res.headersSent) {
+        res.status(502).json({ success: false, message: 'Failed to stream recording' });
+      } else {
+        res.end();
+      }
+    });
+    return audio.stream.pipe(res);
+  } catch (err) {
+    return handleError(res, err, 'Failed to stream recording');
   }
 };

@@ -34,6 +34,7 @@ connectToDatabase()
     require('./cron/clearChats');
     require('./cron/autoEndShifts');
     require('./cron/sendReviewEmails');
+    require('./cron/sendBusinessThankYouEmails');
     require('./cron/refreshInstagramToken');
     require('./cron/checkQuotationReminders');
     require('./cron/deleteExpiredCoupons');
@@ -55,6 +56,9 @@ connectToDatabase()
       startPendingClassificationWorker,
     } = require('./services/pendingClassificationWorker');
     await startPendingClassificationWorker();
+
+    const { startQuoteCheckWorker } = require('./services/quoteCheckWorker');
+    await startQuoteCheckWorker();
 
     // sendBookingConfirmationEmail("67e1e4c301ba1a14b5f9eba5")
 

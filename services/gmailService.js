@@ -1,10 +1,21 @@
 const crypto = require('crypto');
 const { getGmailAuth } = require('./gmailAuthHelper');
+const {
+  getMessageListItemMetadata,
+  getMessageMetas,
+  forgetMessages,
+  forgetThread,
+} = require('./gmailMessageMetaCache');
+const { mapWithConcurrency } = require('../utils/mapWithConcurrency');
+const { createImagePreview } = require('../utils/imagePreview');
 const Admin = require('../models/Admin');
 const fs = require('fs');
 
 function encodeMessage(raw) {
-  return Buffer.from(raw).toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
+  return Buffer.from(raw)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
 }
 
 /** RFC 5322: header block + blank line + body. */
@@ -31,17 +42,22 @@ function decodeBase64Url(value = '') {
 }
 
 function getHeaderValue(headers = [], name) {
-  return headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value;
+  return headers.find((h) => h.name.toLowerCase() === name.toLowerCase())
+    ?.value;
 }
 
 function escapeHtmlForEmail(value) {
-  return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[c]);
+  return String(value == null ? '' : value).replace(
+    /[&<>"']/g,
+    (c) =>
+      ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      })[c],
+  );
 }
 
 /** Light server-side hardening before the client runs DOMPurify. */
@@ -50,7 +66,10 @@ function sanitizeEmailHtml(html) {
   let out = html;
   out = out.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
   out = out.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-  out = out.replace(/<noscript\b[^<]*(?:(?!<\/noscript>)<[^<]*)*<\/noscript>/gi, '');
+  out = out.replace(
+    /<noscript\b[^<]*(?:(?!<\/noscript>)<[^<]*)*<\/noscript>/gi,
+    '',
+  );
   out = out.replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '');
   out = out.replace(/<object\b[^<]*(?:(?!<\/object>)<[^<]*)*<\/object>/gi, '');
   out = out.replace(/<embed\b[^>]*>/gi, '');
@@ -89,11 +108,15 @@ function extractMessageBodyForDisplay(payload) {
   const plainParts = [];
   collectMimeBodies(payload, htmlParts, plainParts);
   if (htmlParts.length) {
-    const html = htmlParts.reduce((best, cur) => (cur.length > best.length ? cur : best));
+    const html = htmlParts.reduce((best, cur) =>
+      cur.length > best.length ? cur : best,
+    );
     return { content: sanitizeEmailHtml(html), source: 'html' };
   }
   if (plainParts.length) {
-    const plain = plainParts.reduce((best, cur) => (cur.length > best.length ? cur : best));
+    const plain = plainParts.reduce((best, cur) =>
+      cur.length > best.length ? cur : best,
+    );
     const wrapped = `<pre class="email-plain-fallback">${escapeHtmlForEmail(plain)}</pre>`;
     return { content: sanitizeEmailHtml(wrapped), source: 'plain' };
   }
@@ -156,7 +179,9 @@ function splitMainAndQuotedContent(fullSanitizedHtml) {
     };
   }
 
-  const preMatch = html.match(/^<pre class="email-plain-fallback">([\s\S]*)<\/pre>$/i);
+  const preMatch = html.match(
+    /^<pre class="email-plain-fallback">([\s\S]*)<\/pre>$/i,
+  );
   if (preMatch) {
     const inner = preMatch[1];
     const plainPatterns = [
@@ -171,10 +196,10 @@ function splitMainAndQuotedContent(fullSanitizedHtml) {
         const quotedInner = inner.slice(hit).trim();
         return {
           contentMain: sanitizeEmailHtml(
-            `<pre class="email-plain-fallback">${mainInner}</pre>`
+            `<pre class="email-plain-fallback">${mainInner}</pre>`,
           ),
           quotedContent: sanitizeEmailHtml(
-            `<pre class="email-plain-quoted">${quotedInner}</pre>`
+            `<pre class="email-plain-quoted">${quotedInner}</pre>`,
           ),
         };
       }
@@ -218,7 +243,7 @@ function decodeHtmlEntities(text) {
   s = s.replace(/&([a-z]+);/gi, (m, name) =>
     Object.prototype.hasOwnProperty.call(named, name.toLowerCase())
       ? named[name.toLowerCase()]
-      : m
+      : m,
   );
   return s;
 }
@@ -245,10 +270,10 @@ function stripQuotedRepliesForClassifier(text) {
   let body = String(text || '');
 
   if (/<[a-z][^>]*>/i.test(body) || /gmail_quote|blockquote/i.test(body)) {
-    const { contentMain } = splitMainAndQuotedContent(
-      sanitizeEmailHtml(body)
-    );
-    body = contentMain ? htmlMimeToPlainText(contentMain) : htmlMimeToPlainText(body);
+    const { contentMain } = splitMainAndQuotedContent(sanitizeEmailHtml(body));
+    body = contentMain
+      ? htmlMimeToPlainText(contentMain)
+      : htmlMimeToPlainText(body);
   }
 
   const plainPatterns = [
@@ -327,16 +352,18 @@ function extractClassifierContentMain(payload) {
 
   if (plainParts.length) {
     body = plainParts.reduce((best, cur) =>
-      cur.length > best.length ? cur : best
+      cur.length > best.length ? cur : best,
     );
-    const wrapped = body.match(/^<pre class="email-plain-fallback">([\s\S]*)<\/pre>$/i);
+    const wrapped = body.match(
+      /^<pre class="email-plain-fallback">([\s\S]*)<\/pre>$/i,
+    );
     if (wrapped) {
       body = wrapped[1];
     }
     body = decodeHtmlEntities(body);
   } else if (htmlParts.length) {
     const html = htmlParts.reduce((best, cur) =>
-      cur.length > best.length ? cur : best
+      cur.length > best.length ? cur : best,
     );
     body = htmlMimeToPlainText(html);
   }
@@ -385,7 +412,7 @@ async function getThreadClassifyPayload(adminId, threadId) {
   const oldest = sortThreadMessagesOldestFirst(messages)[0];
   const headers = oldest.payload?.headers || [];
   const subject = normalizeClassifierSubject(
-    getHeaderValue(headers, 'Subject') || '(no subject)'
+    getHeaderValue(headers, 'Subject') || '(no subject)',
   );
   const contentMain = extractClassifierContentMain(oldest.payload);
   const from = getHeaderValue(headers, 'From') || '';
@@ -477,7 +504,7 @@ function collectCidAttachmentMap(payload, map = {}) {
   if (!payload) return map;
   const headers = payload.headers || [];
   const cidHeader = headers.find(
-    (h) => h.name && h.name.toLowerCase() === 'content-id'
+    (h) => h.name && h.name.toLowerCase() === 'content-id',
   );
   if (
     cidHeader?.value &&
@@ -486,7 +513,9 @@ function collectCidAttachmentMap(payload, map = {}) {
   ) {
     let id = String(cidHeader.value).trim().replace(/^<|>$/g, '');
     if (id) {
-      const mimeType = (payload.mimeType || 'application/octet-stream').split(';')[0].trim();
+      const mimeType = (payload.mimeType || 'application/octet-stream')
+        .split(';')[0]
+        .trim();
       map[id.toLowerCase()] = {
         attachmentId: payload.body.attachmentId,
         mimeType: mimeType || 'application/octet-stream',
@@ -530,15 +559,15 @@ async function prefetchCidDataUrls(adminId, messageId, cidMap) {
         if (pad) normalized += '='.repeat(4 - pad);
         dataUrlByAttachmentId.set(
           attachmentId,
-          `data:${mimeType};base64,${normalized}`
+          `data:${mimeType};base64,${normalized}`,
         );
       } catch (err) {
         console.warn(
           `[inline cid] skip attachment ${attachmentId} on ${messageId}:`,
-          err.message
+          err.message,
         );
       }
-    })
+    }),
   );
 
   return dataUrlByAttachmentId;
@@ -546,7 +575,12 @@ async function prefetchCidDataUrls(adminId, messageId, cidMap) {
 
 /** Replace cid:… with pre-fetched data: URLs (sync; no Gmail I/O). */
 function applyCidDataUrls(html, cidMap, dataUrlByAttachmentId) {
-  if (!html || typeof html !== 'string' || !cidMap || !Object.keys(cidMap).length) {
+  if (
+    !html ||
+    typeof html !== 'string' ||
+    !cidMap ||
+    !Object.keys(cidMap).length
+  ) {
     return html;
   }
   let out = html;
@@ -559,12 +593,26 @@ function applyCidDataUrls(html, cidMap, dataUrlByAttachmentId) {
   return out;
 }
 
+/**
+ * True when every inline image sits in a quoted `<img src="cid:…">`, which the page
+ * loads itself. Other uses (CSS backgrounds, unquoted src) must be embedded here.
+ */
+function pageCanLoadCidImages(html, cidMap) {
+  const rest = html.replace(
+    /<img\b[^>]*?\bsrc\s*=\s*(["'])cid:[^"']+\1[^>]*>/gi,
+    '',
+  );
+  return !Object.values(cidMap).some((meta) =>
+    new RegExp(`cid:${escapeRegExp(meta.cidForReplace)}`, 'i').test(rest),
+  );
+}
+
 const GMAIL_TINY_INLINE_IMAGE_BYTES = 4096;
 
 function getMimePartHeader(headers, headerNameLower) {
   if (!headers || !headerNameLower) return '';
   const h = headers.find(
-    (x) => x.name && String(x.name).toLowerCase() === headerNameLower
+    (x) => x.name && String(x.name).toLowerCase() === headerNameLower,
   );
   return h?.value != null ? String(h.value).trim() : '';
 }
@@ -633,7 +681,7 @@ function isFileAttachmentPart(part) {
   const cdRaw = getMimePartHeader(headers, 'content-disposition');
   const parsedCd = parseContentDispositionHeader(cdRaw);
   const contentIdRaw = normalizeContentIdHeaderValue(
-    getMimePartHeader(headers, 'content-id')
+    getMimePartHeader(headers, 'content-id'),
   );
   const mimeType =
     (part.mimeType || 'application/octet-stream').split(';')[0].trim() ||
@@ -654,7 +702,7 @@ function buildAttachmentMetaFromPart(part, messageId) {
   const cdRaw = getMimePartHeader(headers, 'content-disposition');
   const parsedCd = parseContentDispositionHeader(cdRaw);
   const contentIdRaw = normalizeContentIdHeaderValue(
-    getMimePartHeader(headers, 'content-id')
+    getMimePartHeader(headers, 'content-id'),
   );
   const contentId = contentIdRaw || null;
   const contentIdLookupKey = contentIdRaw ? contentIdRaw.toLowerCase() : null;
@@ -672,8 +720,7 @@ function buildAttachmentMetaFromPart(part, messageId) {
   const mimeType =
     (part.mimeType || 'application/octet-stream').split(';')[0].trim() ||
     'application/octet-stream';
-  const size =
-    typeof part.body?.size === 'number' ? part.body.size : undefined;
+  const size = typeof part.body?.size === 'number' ? part.body.size : undefined;
 
   const contentDisposition = parsedCd.type;
 
@@ -690,6 +737,7 @@ function buildAttachmentMetaFromPart(part, messageId) {
     mimeType,
     size,
     attachmentRole,
+    ...(contentId ? { contentId } : {}),
   };
 
   if (messageId != null) {
@@ -721,7 +769,7 @@ function collectOrderAttachmentsFromMessages(messages = []) {
     const messageId = msg.id;
     const metaList = extractAttachmentMetaWithMessageId(
       msg.payload?.parts || [],
-      messageId
+      messageId,
     );
 
     for (const meta of metaList) {
@@ -756,7 +804,7 @@ function sliceThreadMessagesPage(sortedMessages, options = {}) {
   if (options.before != null && String(options.before).trim() !== '') {
     const beforeMs = Number(options.before);
     const idx = sortedMessages.findIndex(
-      (m) => (Number(m.internalDate) || 0) >= beforeMs
+      (m) => (Number(m.internalDate) || 0) >= beforeMs,
     );
     endExclusive = idx === -1 ? total : idx;
   }
@@ -770,12 +818,18 @@ function sliceThreadMessagesPage(sortedMessages, options = {}) {
   return { chunk, total, hasMore, nextBefore };
 }
 
-async function buildThreadMessageForClient(adminId, msg, threadIdFallback) {
+/** `leaveCidImages`: send inline images as `cid:` when the page can load them itself. */
+async function buildThreadMessageForClient(
+  adminId,
+  msg,
+  threadIdFallback,
+  { leaveCidImages = false } = {},
+) {
   const headers = msg.payload?.headers || [];
   const messageId = msg.id;
   const attachments = extractAttachmentMetaWithMessageId(
     msg.payload?.parts || [],
-    messageId
+    messageId,
   );
   const { content: contentRaw } = extractMessageBodyForDisplay(msg.payload);
   const { contentMain: splitMain } = splitMainAndQuotedContent(contentRaw);
@@ -787,17 +841,18 @@ async function buildThreadMessageForClient(adminId, msg, threadIdFallback) {
   if (
     contentMainRaw &&
     /cid:/i.test(contentMainRaw) &&
-    Object.keys(cidMap).length > 0
+    Object.keys(cidMap).length > 0 &&
+    !(leaveCidImages && pageCanLoadCidImages(contentMainRaw, cidMap))
   ) {
     const dataUrlByAttachmentId = await prefetchCidDataUrls(
       adminId,
       messageId,
-      cidMap
+      cidMap,
     );
     contentMain = applyCidDataUrls(
       contentMainRaw,
       cidMap,
-      dataUrlByAttachmentId
+      dataUrlByAttachmentId,
     );
   }
 
@@ -829,7 +884,7 @@ async function getThreadMessagesForClient(adminId, threadId) {
     const sorted = sortThreadMessagesOldestFirst(threadMeta.messages || []);
 
     const messages = await mapWithConcurrency(sorted, 8, async (stub) =>
-      getMessageListItemMetadata(gmail, stub.id)
+      getMessageListItemMetadata(gmail, stub.id),
     );
 
     return {
@@ -883,16 +938,14 @@ function isOutboundFromAddress(fromAddress, businessEmail) {
   if (businessEmail && addr === businessEmail) return true;
   const domain = addr.split('@')[1] || '';
   if (domain.includes('londonwaste')) return true;
-  return Boolean(
-    domain && BUSINESS_OUTBOUND_EMAIL_DOMAINS.includes(domain)
-  );
+  return Boolean(domain && BUSINESS_OUTBOUND_EMAIL_DOMAINS.includes(domain));
 }
 
 /** Plain-text context from a Gmail API message object (no extra fetch). */
 function listPhotoAttachmentsFromGmailMessage(msg) {
   const attachments = extractAttachmentMetaWithMessageId(
     msg?.payload?.parts || [],
-    msg?.id
+    msg?.id,
   );
   return attachments.filter((a) => {
     if (!a?.attachmentId) return false;
@@ -926,8 +979,7 @@ function plainContextFromGmailMessage(msg) {
   const headers = msg.payload?.headers || [];
   const { content: contentRaw } = extractMessageBodyForDisplay(msg.payload);
   const { contentMain: splitMain } = splitMainAndQuotedContent(contentRaw);
-  const mainHtml =
-    splitMain && splitMain.length > 0 ? splitMain : contentRaw;
+  const mainHtml = splitMain && splitMain.length > 0 ? splitMain : contentRaw;
   const contentMain = plainTextForSuggestReply(mainHtml);
   const photoCount = listPhotoAttachmentsFromGmailMessage(msg).length;
 
@@ -937,7 +989,7 @@ function plainContextFromGmailMessage(msg) {
     from: getHeaderValue(headers, 'From') || '',
     to: getHeaderValue(headers, 'To') || '',
     subject: normalizeClassifierSubject(
-      getHeaderValue(headers, 'Subject') || '(no subject)'
+      getHeaderValue(headers, 'Subject') || '(no subject)',
     ),
     contentMain,
     photoCount,
@@ -946,13 +998,17 @@ function plainContextFromGmailMessage(msg) {
 }
 
 async function resolveAdminGmailEmail(adminId) {
-  const admin = await Admin.findById(adminId).select('gmailEmailAddress').lean();
+  const admin = await Admin.findById(adminId)
+    .select('gmailEmailAddress')
+    .lean();
   if (admin?.gmailEmailAddress) {
     return String(admin.gmailEmailAddress).trim().toLowerCase();
   }
   try {
     const profile = await getProfile(adminId);
-    return String(profile.emailAddress || '').trim().toLowerCase();
+    return String(profile.emailAddress || '')
+      .trim()
+      .toLowerCase();
   } catch {
     return '';
   }
@@ -1038,7 +1094,7 @@ async function getSuggestReplyThreadContext(adminId, threadId, messageId) {
   const target = plainContextFromGmailMessage(sorted[targetIndex]);
   const messagesThroughTarget = sorted.slice(0, targetIndex + 1);
   const threadHistory = messagesThroughTarget.map((msg) =>
-    buildSuggestReplyThreadRow(msg, businessEmail)
+    buildSuggestReplyThreadRow(msg, businessEmail),
   );
 
   return {
@@ -1100,7 +1156,12 @@ async function getMessageBodyForClient(adminId, messageId) {
       format: 'full',
     });
     const msg = res.data;
-    const built = await buildThreadMessageForClient(adminId, msg, msg.threadId);
+    const built = await buildThreadMessageForClient(
+      adminId,
+      msg,
+      msg.threadId,
+      { leaveCidImages: true },
+    );
     return {
       id: built.id,
       threadId: built.threadId,
@@ -1136,7 +1197,7 @@ async function getThreadFullForClient(adminId, threadId, options = {}) {
     const sorted = sortThreadMessagesOldestFirst(threadMeta.messages || []);
     const { chunk, total, hasMore, nextBefore } = sliceThreadMessagesPage(
       sorted,
-      { limit, before }
+      { limit, before },
     );
 
     const fullMessages = await mapWithConcurrency(chunk, 6, async (stub) => {
@@ -1149,13 +1210,15 @@ async function getThreadFullForClient(adminId, threadId, options = {}) {
     });
 
     const messages = await mapWithConcurrency(fullMessages, 6, async (msg) =>
-      buildThreadMessageForClient(adminId, msg, tid)
+      buildThreadMessageForClient(adminId, msg, tid),
     );
 
     let quoteItems = [];
     try {
       const ThreadClassification = require('../models/ThreadClassification');
-      const classification = await ThreadClassification.findOne({ threadId: tid })
+      const classification = await ThreadClassification.findOne({
+        threadId: tid,
+      })
         .select('quoteItems')
         .lean();
       if (classification) {
@@ -1163,9 +1226,7 @@ async function getThreadFullForClient(adminId, threadId, options = {}) {
           Array.isArray(classification.quoteItems)
             ? classification.quoteItems
             : []
-        ).map(
-          require('./threadQuoteItemsService').formatItemForClient
-        );
+        ).map(require('./threadQuoteItemsService').formatItemForClient);
       }
     } catch (_) {
       // quote fields are optional on full thread
@@ -1240,15 +1301,19 @@ function cleanupFiles(files = []) {
         fs.unlinkSync(file.path);
       }
     } catch (error) {
-      console.error('Failed to cleanup attachment file:', file.path, error.message);
+      console.error(
+        'Failed to cleanup attachment file:',
+        file.path,
+        error.message,
+      );
     }
   }
 }
 
 async function sendEmail(adminId, to, subject, text, attachments = []) {
   try {
-  const gmail = await getGmailAuth(adminId);
-  const admin = await Admin.findById(adminId);
+    const gmail = await getGmailAuth(adminId);
+    const admin = await Admin.findById(adminId);
 
     console.log('Sending email with:', {
       adminId,
@@ -1256,7 +1321,7 @@ async function sendEmail(adminId, to, subject, text, attachments = []) {
       subject,
       hasAttachments: attachments.length > 0,
       attachmentCount: attachments.length,
-      hasSignature: !!admin.emailSignature
+      hasSignature: !!admin.emailSignature,
     });
 
     // Get authenticated user email
@@ -1281,21 +1346,29 @@ async function sendEmail(adminId, to, subject, text, attachments = []) {
         console.log('Processing attachment:', {
           filename: file.originalname,
           mimetype: file.mimetype,
-          size: file.size
+          size: file.size,
         });
 
         const content = fs.readFileSync(file.path).toString('base64');
         messageParts.push(`--${boundary}`);
         messageParts.push(`Content-Type: ${file.mimetype}`);
         messageParts.push('Content-Transfer-Encoding: base64');
-        messageParts.push(`Content-Disposition: attachment; filename="${file.originalname}"`);
+        messageParts.push(
+          `Content-Disposition: attachment; filename="${file.originalname}"`,
+        );
         messageParts.push('');
         messageParts.push(content);
-        
+
         console.log('Attachment processed successfully:', file.originalname);
       } catch (attachmentError) {
-        console.error('Error processing attachment:', file.originalname, attachmentError);
-        throw new Error(`Failed to process attachment ${file.originalname}: ${attachmentError.message}`);
+        console.error(
+          'Error processing attachment:',
+          file.originalname,
+          attachmentError,
+        );
+        throw new Error(
+          `Failed to process attachment ${file.originalname}: ${attachmentError.message}`,
+        );
       }
     }
 
@@ -1312,7 +1385,7 @@ async function sendEmail(adminId, to, subject, text, attachments = []) {
       `User-Agent: London Waste Management Gmail Integration`,
       `X-Mailer: London Waste Management System`,
       '',
-      messageParts.join('\r\n')
+      messageParts.join('\r\n'),
     ].join('\r\n');
 
     console.log('Sending email via Gmail API...');
@@ -1322,16 +1395,16 @@ async function sendEmail(adminId, to, subject, text, attachments = []) {
       subject,
       messageId,
       hasAttachments: attachments.length > 0,
-      attachmentCount: attachments.length
+      attachmentCount: attachments.length,
     });
 
-  const res = await gmail.users.messages.send({
-    userId: 'me',
+    const res = await gmail.users.messages.send({
+      userId: 'me',
       requestBody: { raw: encodeMessage(rawMessage) },
-  });
+    });
 
     console.log('Email sent successfully:', res.data);
-  return res.data;
+    return res.data;
   } catch (error) {
     console.error('Error in sendEmail:', {
       error: error.message,
@@ -1339,7 +1412,7 @@ async function sendEmail(adminId, to, subject, text, attachments = []) {
       adminId,
       to,
       subject,
-      attachmentCount: attachments.length
+      attachmentCount: attachments.length,
     });
     throw error;
   }
@@ -1353,9 +1426,9 @@ async function fetchEmails(adminId, label = 'INBOX') {
     q: 'category:primary',
     maxResults: 20,
   });
-  console.log(res.data)
+  console.log(res.data);
   const messages = res.data.messages || [];
-  return Promise.all(messages.map(msg => getEmailById(adminId, msg.id)));
+  return Promise.all(messages.map((msg) => getEmailById(adminId, msg.id)));
 }
 
 async function searchEmails(adminId, query = '') {
@@ -1367,7 +1440,7 @@ async function searchEmails(adminId, query = '') {
   });
 
   const messages = res.data.messages || [];
-  return Promise.all(messages.map(msg => getEmailById(adminId, msg.id)));
+  return Promise.all(messages.map((msg) => getEmailById(adminId, msg.id)));
 }
 
 /** Gmail `q` for name/email in From, To, or Subject (server-side, no full-body fetch). */
@@ -1377,29 +1450,6 @@ function buildNameSearchGmailQuery(name) {
   const escaped = trimmed.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const token = trimmed.includes(' ') ? `"${escaped}"` : escaped;
   return `(from:${token} OR to:${token} OR subject:${token})`;
-}
-
-async function getMessageListItemMetadata(gmail, messageId) {
-  const res = await gmail.users.messages.get({
-    userId: 'me',
-    id: messageId,
-    format: 'metadata',
-    metadataHeaders: ['From', 'To', 'Subject', 'Date', 'Cc'],
-  });
-  const data = res.data;
-  const headers = data.payload?.headers || [];
-  return {
-    id: data.id,
-    threadId: data.threadId,
-    snippet: data.snippet || '',
-    labelIds: data.labelIds || [],
-    internalDate: data.internalDate != null ? String(data.internalDate) : '',
-    from: getHeaderValue(headers, 'From') || '',
-    to: getHeaderValue(headers, 'To') || '',
-    cc: getHeaderValue(headers, 'Cc') || '',
-    subject: getHeaderValue(headers, 'Subject') || '(no subject)',
-    date: getHeaderValue(headers, 'Date') || '',
-  };
 }
 
 /** Inbox/list row: metadata only (no content). Always includes threadId + id. */
@@ -1419,23 +1469,6 @@ function formatInboxListMessage(meta, threadMessageCount) {
   };
 }
 
-async function mapWithConcurrency(items, limit, fn) {
-  if (!items.length) return [];
-  const results = new Array(items.length);
-  let nextIndex = 0;
-
-  async function worker() {
-    while (nextIndex < items.length) {
-      const i = nextIndex++;
-      results[i] = await fn(items[i], i);
-    }
-  }
-
-  const workers = Math.min(limit, items.length);
-  await Promise.all(Array.from({ length: workers }, () => worker()));
-  return results;
-}
-
 /**
  * Fast search by name/email in From, To, or Subject (all mail, Gmail `q` + metadata only).
  */
@@ -1445,7 +1478,10 @@ async function searchMessagesByName(adminId, options = {}) {
     return { messages: [], nextPageToken: null, resultSizeEstimate: 0 };
   }
 
-  const maxResults = Math.min(Math.max(Number(options.maxResults) || 25, 1), 50);
+  const maxResults = Math.min(
+    Math.max(Number(options.maxResults) || 25, 1),
+    50,
+  );
   const gmailQ = buildNameSearchGmailQuery(name);
   const gmail = await getGmailAuth(adminId);
 
@@ -1468,7 +1504,7 @@ async function searchMessagesByName(adminId, options = {}) {
   }
 
   const messages = await mapWithConcurrency(stubs, 8, async (stub) =>
-    getMessageListItemMetadata(gmail, stub.id)
+    getMessageListItemMetadata(gmail, stub.id),
   );
 
   return {
@@ -1482,62 +1518,62 @@ async function searchMessagesByName(adminId, options = {}) {
 async function getEmailById(adminId, messageId) {
   try {
     console.log('getEmailById called with:', { adminId, messageId });
-    
-  const gmail = await getGmailAuth(adminId);
+
+    const gmail = await getGmailAuth(adminId);
     // console.log('Gmail auth successful for getEmailById');
-    
-  const res = await gmail.users.messages.get({
-    userId: 'me',
-    id: messageId,
-    format: 'full',
-  });
+
+    const res = await gmail.users.messages.get({
+      userId: 'me',
+      id: messageId,
+      format: 'full',
+    });
 
     // console.log('Gmail API response received');
-  const data = res.data;
-  const headers = data.payload?.headers || [];
+    const data = res.data;
+    const headers = data.payload?.headers || [];
 
-  const from = getHeaderValue(headers, 'From');
-  const to = getHeaderValue(headers, 'To');
-  const cc = getHeaderValue(headers, 'Cc');
-  const bcc = getHeaderValue(headers, 'Bcc');
-  const subject = getHeaderValue(headers, 'Subject');
-  const date = getHeaderValue(headers, 'Date');
+    const from = getHeaderValue(headers, 'From');
+    const to = getHeaderValue(headers, 'To');
+    const cc = getHeaderValue(headers, 'Cc');
+    const bcc = getHeaderValue(headers, 'Bcc');
+    const subject = getHeaderValue(headers, 'Subject');
+    const date = getHeaderValue(headers, 'Date');
     const messageIdHeader = getHeaderValue(headers, 'Message-ID');
-  const references = getHeaderValue(headers, 'References');
-  const snippet = data.snippet || '';
-  const body = extractMessageContent(data.payload);
-  const attachments = extractAttachmentMeta(data.payload?.parts || []);
+    const references = getHeaderValue(headers, 'References');
+    const snippet = data.snippet || '';
+    const body = extractMessageContent(data.payload);
+    const attachments = extractAttachmentMeta(data.payload?.parts || []);
 
     const result = {
-      id: data.id,  // Always use Gmail's internal message ID
-    threadId: data.threadId,
-    from,
-    to,
-    subject,
-    date,
+      id: data.id, // Always use Gmail's internal message ID
+      threadId: data.threadId,
+      from,
+      to,
+      subject,
+      date,
       cc,
       bcc,
-      messageId: messageIdHeader,  // Store the Message-ID header separately
-    references,
+      messageId: messageIdHeader, // Store the Message-ID header separately
+      references,
       snippet,
-    content: body,
+      content: body,
       attachments,
-    labelIds: data.labelIds,
-  };
-    
-    // console.log('Email processed successfully:', { 
-    //   id: result.id, 
-    //   messageId: result.messageId, 
-    //   subject: result.subject 
+      labelIds: data.labelIds,
+    };
+
+    // console.log('Email processed successfully:', {
+    //   id: result.id,
+    //   messageId: result.messageId,
+    //   subject: result.subject
     // });
-    
+
     return result;
   } catch (error) {
     console.error('Error in getEmailById:', {
       error: error.message,
       stack: error.stack,
       adminId,
-      messageId
+      messageId,
     });
     throw error;
   }
@@ -1546,9 +1582,9 @@ async function getEmailById(adminId, messageId) {
 async function findMessageIdByHeaderId(adminId, messageIdHeader) {
   try {
     console.log('Searching for message with Message-ID:', messageIdHeader);
-    
+
     const gmail = await getGmailAuth(adminId);
-    
+
     // Search for the email using the Message-ID header
     const searchQuery = `rfc822msgid:${messageIdHeader}`;
     const res = await gmail.users.messages.list({
@@ -1559,16 +1595,21 @@ async function findMessageIdByHeaderId(adminId, messageIdHeader) {
 
     if (res.data.messages && res.data.messages.length > 0) {
       const gmailMessageId = res.data.messages[0].id;
-      console.log('Found Gmail message ID:', gmailMessageId, 'for Message-ID:', messageIdHeader);
+      console.log(
+        'Found Gmail message ID:',
+        gmailMessageId,
+        'for Message-ID:',
+        messageIdHeader,
+      );
       return gmailMessageId;
     }
-    
+
     console.log('No message found with Message-ID:', messageIdHeader);
     return null;
   } catch (error) {
     console.error('Error in findMessageIdByHeaderId:', {
       error: error.message,
-      messageIdHeader
+      messageIdHeader,
     });
     throw error;
   }
@@ -1578,7 +1619,7 @@ async function replyToEmail(
   adminId,
   messageId,
   attachments = [],
-  options = {}
+  options = {},
 ) {
   try {
     console.log('=== REPLY EMAIL DEBUG START ===');
@@ -1605,19 +1646,23 @@ async function replyToEmail(
         ? opts.content.trim()
         : '';
 
-  const gmail = await getGmailAuth(adminId);
+    const gmail = await getGmailAuth(adminId);
     console.log('Gmail auth successful');
-    
-  const admin = await Admin.findById(adminId);
+
+    const admin = await Admin.findById(adminId);
     if (!admin) throw new Error('Admin not found');
-    console.log('Admin found:', { adminId: admin._id, hasSignature: !!admin.emailSignature });
+    console.log('Admin found:', {
+      adminId: admin._id,
+      hasSignature: !!admin.emailSignature,
+    });
 
     // If messageId is a Message-ID header, resolve it to Gmail ID
     let actualMessageId = messageId;
     if (messageId.includes('@')) {
       console.log('Resolving Message-ID to Gmail ID...');
       const gmailId = await findMessageIdByHeaderId(adminId, messageId);
-      if (!gmailId) throw new Error(`No Gmail message found with Message-ID: ${messageId}`);
+      if (!gmailId)
+        throw new Error(`No Gmail message found with Message-ID: ${messageId}`);
       actualMessageId = gmailId;
       console.log('Resolved to Gmail ID:', actualMessageId);
     }
@@ -1630,16 +1675,16 @@ async function replyToEmail(
       subject: original.subject,
       from: original.from,
       threadId: original.threadId,
-      messageId: original.messageId
+      messageId: original.messageId,
     });
 
     // Extract email from `From` header
     let replyToEmail = original.from;
-    console.log("Original from field:", replyToEmail);
+    console.log('Original from field:', replyToEmail);
     const match = replyToEmail.match(/<(.+?)>/);
     if (match) {
       replyToEmail = match[1];
-      console.log("Extracted email address:", replyToEmail);
+      console.log('Extracted email address:', replyToEmail);
     }
 
     // Prevent replying to self (only when To is derived from original From)
@@ -1663,9 +1708,18 @@ async function replyToEmail(
 
     // Get thread ID and message ID for proper threading
     const threadId = original.threadId;
-    const inReplyTo = formatRfcMessageId(original.messageId) || formatRfcMessageId(original.id);
-    const referencesChain = [original.references, inReplyTo].filter(Boolean).join(' ').trim();
-    console.log('Threading info:', { threadId, inReplyTo, toHeader, subjectLine });
+    const inReplyTo =
+      formatRfcMessageId(original.messageId) || formatRfcMessageId(original.id);
+    const referencesChain = [original.references, inReplyTo]
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    console.log('Threading info:', {
+      threadId,
+      inReplyTo,
+      toHeader,
+      subjectLine,
+    });
 
     const htmlContent = explicitContentMain || explicitContent;
     if (!String(htmlContent).trim()) {
@@ -1695,21 +1749,32 @@ async function replyToEmail(
           console.log('Processing attachment for reply:', {
             filename: file.originalname,
             mimetype: file.mimetype,
-            size: file.size
+            size: file.size,
           });
 
           const content = fs.readFileSync(file.path).toString('base64');
           messageParts.push(`--${boundary}`);
           messageParts.push(`Content-Type: ${file.mimetype}`);
           messageParts.push('Content-Transfer-Encoding: base64');
-          messageParts.push(`Content-Disposition: attachment; filename="${file.originalname}"`);
+          messageParts.push(
+            `Content-Disposition: attachment; filename="${file.originalname}"`,
+          );
           messageParts.push('');
           messageParts.push(content);
-          
-          console.log('Attachment processed successfully for reply:', file.originalname);
+
+          console.log(
+            'Attachment processed successfully for reply:',
+            file.originalname,
+          );
         } catch (attachmentError) {
-          console.error('Error processing attachment for reply:', file.originalname, attachmentError);
-          throw new Error(`Failed to process attachment ${file.originalname}: ${attachmentError.message}`);
+          console.error(
+            'Error processing attachment for reply:',
+            file.originalname,
+            attachmentError,
+          );
+          throw new Error(
+            `Failed to process attachment ${file.originalname}: ${attachmentError.message}`,
+          );
         }
       }
 
@@ -1729,7 +1794,9 @@ async function replyToEmail(
         `X-Mailer: London Waste Management System`,
       ];
 
-      raw = encodeMessage(buildRawMime(replyHeaderLines, messageParts.join('\r\n')));
+      raw = encodeMessage(
+        buildRawMime(replyHeaderLines, messageParts.join('\r\n')),
+      );
     } else {
       const replyHeaderLines = [
         `From: ${authenticatedEmail}`,
@@ -1754,18 +1821,18 @@ async function replyToEmail(
       threadId: threadId,
       newMessageId: newMessageId,
       hasAttachments: attachments.length > 0,
-      attachmentCount: attachments.length
+      attachmentCount: attachments.length,
     });
 
     // Send the email
     console.log('Sending reply email via Gmail API...');
-  const res = await gmail.users.messages.send({
-    userId: 'me',
+    const res = await gmail.users.messages.send({
+      userId: 'me',
       requestBody: {
         raw,
         threadId,
       },
-  });
+    });
 
     console.log('Gmail API response:', res.data);
     console.log('=== REPLY EMAIL DEBUG END ===');
@@ -1784,18 +1851,18 @@ async function replyToEmail(
       status: error.status,
       statusCode: error.statusCode,
       response: error.response,
-      stack: error.stack
+      stack: error.stack,
     });
-    
+
     // Log Gmail API specific errors
     if (error.response) {
       console.error('Gmail API Error Response:', {
         status: error.response.status,
         statusText: error.response.statusText,
-        data: error.response.data
+        data: error.response.data,
       });
     }
-    
+
     console.error('=== REPLY EMAIL ERROR END ===');
     throw error;
   } finally {
@@ -1803,30 +1870,40 @@ async function replyToEmail(
   }
 }
 
-async function forwardEmail(adminId, messageId, forwardTo, forwardText, attachments = []) {
+async function forwardEmail(
+  adminId,
+  messageId,
+  forwardTo,
+  forwardText,
+  attachments = [],
+) {
   try {
     console.log('=== FORWARD EMAIL DEBUG START ===');
-    console.log('Input parameters:', { 
-      adminId, 
-      messageId, 
-      forwardTo, 
+    console.log('Input parameters:', {
+      adminId,
+      messageId,
+      forwardTo,
       forwardTextLength: forwardText?.length,
-      attachmentCount: attachments.length 
+      attachmentCount: attachments.length,
     });
-    
-  const gmail = await getGmailAuth(adminId);
+
+    const gmail = await getGmailAuth(adminId);
     console.log('Gmail auth successful');
-    
-  const admin = await Admin.findById(adminId);
+
+    const admin = await Admin.findById(adminId);
     if (!admin) throw new Error('Admin not found');
-    console.log('Admin found:', { adminId: admin._id, hasSignature: !!admin.emailSignature });
+    console.log('Admin found:', {
+      adminId: admin._id,
+      hasSignature: !!admin.emailSignature,
+    });
 
     // If messageId is a Message-ID header, resolve it to Gmail ID
     let actualMessageId = messageId;
     if (messageId.includes('@')) {
       console.log('Resolving Message-ID to Gmail ID...');
       const gmailId = await findMessageIdByHeaderId(adminId, messageId);
-      if (!gmailId) throw new Error(`No Gmail message found with Message-ID: ${messageId}`);
+      if (!gmailId)
+        throw new Error(`No Gmail message found with Message-ID: ${messageId}`);
       actualMessageId = gmailId;
       console.log('Resolved to Gmail ID:', actualMessageId);
     }
@@ -1839,7 +1916,7 @@ async function forwardEmail(adminId, messageId, forwardTo, forwardText, attachme
       subject: original.subject,
       from: original.from,
       threadId: original.threadId,
-      messageId: original.messageId
+      messageId: original.messageId,
     });
 
     // Get authenticated user email
@@ -1874,21 +1951,32 @@ async function forwardEmail(adminId, messageId, forwardTo, forwardText, attachme
           console.log('Processing attachment for forward:', {
             filename: file.originalname,
             mimetype: file.mimetype,
-            size: file.size
+            size: file.size,
           });
 
           const content = fs.readFileSync(file.path).toString('base64');
           messageParts.push(`--${boundary}`);
           messageParts.push(`Content-Type: ${file.mimetype}`);
           messageParts.push('Content-Transfer-Encoding: base64');
-          messageParts.push(`Content-Disposition: attachment; filename="${file.originalname}"`);
+          messageParts.push(
+            `Content-Disposition: attachment; filename="${file.originalname}"`,
+          );
           messageParts.push('');
           messageParts.push(content);
-          
-          console.log('Attachment processed successfully for forward:', file.originalname);
+
+          console.log(
+            'Attachment processed successfully for forward:',
+            file.originalname,
+          );
         } catch (attachmentError) {
-          console.error('Error processing attachment for forward:', file.originalname, attachmentError);
-          throw new Error(`Failed to process attachment ${file.originalname}: ${attachmentError.message}`);
+          console.error(
+            'Error processing attachment for forward:',
+            file.originalname,
+            attachmentError,
+          );
+          throw new Error(
+            `Failed to process attachment ${file.originalname}: ${attachmentError.message}`,
+          );
         }
       }
 
@@ -1906,7 +1994,9 @@ async function forwardEmail(adminId, messageId, forwardTo, forwardText, attachme
         `X-Mailer: London Waste Management System`,
       ];
 
-      raw = encodeMessage(buildRawMime(forwardHeaderLines, messageParts.join('\r\n')));
+      raw = encodeMessage(
+        buildRawMime(forwardHeaderLines, messageParts.join('\r\n')),
+      );
     } else {
       const forwardHeaderLines = [
         `From: ${authenticatedEmail}`,
@@ -1928,19 +2018,19 @@ async function forwardEmail(adminId, messageId, forwardTo, forwardText, attachme
       subject: `Fwd: ${original.subject}`,
       newMessageId: newMessageId,
       hasAttachments: attachments.length > 0,
-      attachmentCount: attachments.length
+      attachmentCount: attachments.length,
     });
 
     // Send the email
     console.log('Sending forward email via Gmail API...');
-  const res = await gmail.users.messages.send({
-    userId: 'me',
-    requestBody: { raw },
-  });
+    const res = await gmail.users.messages.send({
+      userId: 'me',
+      requestBody: { raw },
+    });
 
     console.log('Gmail API response:', res.data);
     console.log('=== FORWARD EMAIL DEBUG END ===');
-  return res.data;
+    return res.data;
   } catch (error) {
     console.error('=== FORWARD EMAIL ERROR ===');
     console.error('Error details:', {
@@ -1949,18 +2039,18 @@ async function forwardEmail(adminId, messageId, forwardTo, forwardText, attachme
       status: error.status,
       statusCode: error.statusCode,
       response: error.response,
-      stack: error.stack
+      stack: error.stack,
     });
-    
+
     // Log Gmail API specific errors
     if (error.response) {
       console.error('Gmail API Error Response:', {
         status: error.response.status,
         statusText: error.response.statusText,
-        data: error.response.data
+        data: error.response.data,
       });
     }
-    
+
     console.error('=== FORWARD EMAIL ERROR END ===');
     throw error;
   } finally {
@@ -1977,17 +2067,20 @@ async function markAsRead(adminId, messageId) {
       removeLabelIds: ['UNREAD'],
     },
   });
+  forgetMessages([messageId]);
 }
 
 async function markAsUnread(adminId, messageId) {
   const gmail = await getGmailAuth(adminId);
-  return gmail.users.messages.modify({
+  const response = await gmail.users.messages.modify({
     userId: 'me',
     id: messageId,
     requestBody: {
       addLabelIds: ['UNREAD'],
     },
   });
+  forgetMessages([messageId]);
+  return response;
 }
 
 async function moveToTrash(adminId, messageId) {
@@ -1996,14 +2089,17 @@ async function moveToTrash(adminId, messageId) {
     userId: 'me',
     id: messageId,
   });
+  forgetMessages([messageId]);
 }
 
 async function untrashMessage(adminId, messageId) {
   const gmail = await getGmailAuth(adminId);
-  return gmail.users.messages.untrash({
+  const response = await gmail.users.messages.untrash({
     userId: 'me',
     id: messageId,
   });
+  forgetMessages([messageId]);
+  return response;
 }
 
 async function getAttachment(adminId, messageId, attachmentId) {
@@ -2014,6 +2110,31 @@ async function getAttachment(adminId, messageId, attachmentId) {
     id: attachmentId,
   });
   return attachment.data;
+}
+
+/**
+ * Small JPEG of a photo attachment, marked `preview: true`. Files that cannot be
+ * resized (e.g. HEIC) are returned as they are, without that mark.
+ */
+async function getAttachmentPreview(adminId, messageId, attachmentId) {
+  const attachment = await getAttachment(adminId, messageId, attachmentId);
+  try {
+    const preview = await createImagePreview(
+      Buffer.from(String(attachment?.data ?? ''), 'base64url'),
+    );
+    return {
+      data: preview.toString('base64'),
+      size: preview.length,
+      mimeType: 'image/jpeg',
+      preview: true,
+    };
+  } catch (err) {
+    console.warn(
+      `[attachment preview] sending the original for message ${messageId}:`,
+      err.message,
+    );
+    return attachment;
+  }
 }
 
 async function getThreadLatestListItem(adminId, threadId) {
@@ -2052,7 +2173,7 @@ async function listMessages(adminId, options = {}) {
     includeSpamTrash = false,
   } = options;
 
-  const response = await gmail.users.messages.list({
+  const listRequest = gmail.users.messages.list({
     userId: 'me',
     labelIds,
     q,
@@ -2060,19 +2181,20 @@ async function listMessages(adminId, options = {}) {
     pageToken,
     includeSpamTrash,
   });
+  const detailed = await getMessageMetas(
+    adminId,
+    gmail,
+    listRequest.then((res) => (res.data.messages || []).map((stub) => stub.id)),
+  );
+  const response = await listRequest;
 
-  const stubs = response.data.messages || [];
-  if (!stubs.length) {
+  if (!detailed.length) {
     return {
       messages: [],
       nextPageToken: response.data.nextPageToken || null,
       resultSizeEstimate: response.data.resultSizeEstimate || 0,
     };
   }
-
-  const detailed = await mapWithConcurrency(stubs, 8, async (stub) =>
-    getMessageListItemMetadata(gmail, stub.id)
-  );
 
   // Prefer Mongo snapshot counts — avoid N× threads.get (Gmail quota).
   const uniqueThreadIds = [
@@ -2093,10 +2215,7 @@ async function listMessages(adminId, options = {}) {
   }
 
   const messages = detailed.map((meta) =>
-    formatInboxListMessage(
-      meta,
-      countByThreadId.get(meta.threadId) ?? 1
-    )
+    formatInboxListMessage(meta, countByThreadId.get(meta.threadId) ?? 1),
   );
 
   return {
@@ -2106,9 +2225,14 @@ async function listMessages(adminId, options = {}) {
   };
 }
 
-async function batchModifyMessages(adminId, ids = [], addLabelIds = [], removeLabelIds = []) {
+async function batchModifyMessages(
+  adminId,
+  ids = [],
+  addLabelIds = [],
+  removeLabelIds = [],
+) {
   const gmail = await getGmailAuth(adminId);
-  return gmail.users.messages.batchModify({
+  const response = await gmail.users.messages.batchModify({
     userId: 'me',
     requestBody: {
       ids,
@@ -2116,14 +2240,18 @@ async function batchModifyMessages(adminId, ids = [], addLabelIds = [], removeLa
       removeLabelIds,
     },
   });
+  forgetMessages(ids);
+  return response;
 }
 
 async function batchDeleteMessages(adminId, ids = []) {
   const gmail = await getGmailAuth(adminId);
-  return gmail.users.messages.batchDelete({
+  const response = await gmail.users.messages.batchDelete({
     userId: 'me',
     requestBody: { ids },
   });
+  forgetMessages(ids);
+  return response;
 }
 
 /** In-memory cache for labels.get (unread / totals). Default 10 minutes. */
@@ -2260,13 +2388,19 @@ async function getThread(adminId, threadId) {
   return response.data;
 }
 
-async function modifyThread(adminId, threadId, addLabelIds = [], removeLabelIds = []) {
+async function modifyThread(
+  adminId,
+  threadId,
+  addLabelIds = [],
+  removeLabelIds = [],
+) {
   const gmail = await getGmailAuth(adminId);
   const response = await gmail.users.threads.modify({
     userId: 'me',
     id: threadId,
     requestBody: { addLabelIds, removeLabelIds },
   });
+  forgetThread(threadId);
   return response.data;
 }
 
@@ -2276,6 +2410,7 @@ async function trashThread(adminId, threadId) {
     userId: 'me',
     id: threadId,
   });
+  forgetThread(threadId);
   return response.data;
 }
 
@@ -2285,15 +2420,18 @@ async function untrashThread(adminId, threadId) {
     userId: 'me',
     id: threadId,
   });
+  forgetThread(threadId);
   return response.data;
 }
 
 async function deleteThread(adminId, threadId) {
   const gmail = await getGmailAuth(adminId);
-  return gmail.users.threads.delete({
+  const response = await gmail.users.threads.delete({
     userId: 'me',
     id: threadId,
   });
+  forgetThread(threadId);
+  return response;
 }
 
 async function listDrafts(adminId, options = {}) {
@@ -2490,8 +2628,7 @@ async function pollNewMessages(adminId, options = {}) {
     }
 
     pageIndex += 1;
-    latestHistoryId =
-      historyResponse.data.historyId || latestHistoryId;
+    latestHistoryId = historyResponse.data.historyId || latestHistoryId;
     pageToken = historyResponse.data.nextPageToken || undefined;
 
     const histories = historyResponse.data.history || [];
@@ -2545,7 +2682,7 @@ async function pollNewMessages(adminId, options = {}) {
     }
 
     console.log(
-      `[Gmail Sync] admin=${adminId} page=${pageIndex} historyRecords=${histories.length} messages=${pageMessages.length} batchSize=${batchSize}${pageToken ? ' (more pages)' : ''}`
+      `[Gmail Sync] admin=${adminId} page=${pageIndex} historyRecords=${histories.length} messages=${pageMessages.length} batchSize=${batchSize}${pageToken ? ' (more pages)' : ''}`,
     );
 
     // Checkpoint progress so a mid-backlog failure can resume without replaying
@@ -2569,8 +2706,6 @@ async function pollNewMessages(adminId, options = {}) {
   return { newMessages, historyId: latestHistoryId };
 }
 
-
-
 module.exports = {
   sendEmail,
   getProfile,
@@ -2590,6 +2725,7 @@ module.exports = {
   batchModifyMessages,
   batchDeleteMessages,
   getAttachment,
+  getAttachmentPreview,
   listPhotoAttachmentsFromGmailMessage,
   getMessageMainHtml,
   downloadAttachmentBuffer,

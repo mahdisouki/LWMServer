@@ -11,6 +11,7 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 const DailySheet = require('../models/DailySheet');
 const Fuel = require('../models/Fuel');
+const { resolveFuelUnit } = require('../services/fuelUnitService');
 
 const connectDB = async () => {
   await mongoose.connect(process.env.MONGODB_URI);
@@ -49,6 +50,11 @@ const migrate = async () => {
             `Invalid amount on sheet ${doc._id} fuel entry: ${JSON.stringify(entry)}`,
           );
         }
+        const fuelUnit = await resolveFuelUnit({
+          driverId: doc.driverId,
+          date: doc.date,
+          dailySheet: doc,
+        });
         const fuelDoc = await Fuel.create({
           driverId: doc.driverId,
           dailySheetId: doc._id,
@@ -59,6 +65,7 @@ const migrate = async () => {
           addedBy: entry.addedBy,
           date: entry.time ? new Date(entry.time) : doc.date,
           linkedToDailySheet: true,
+          ...fuelUnit,
         });
         newIds.push(fuelDoc._id);
         fuelsCreated += 1;

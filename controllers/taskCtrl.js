@@ -9,6 +9,7 @@ const paypal = require('@paypal/checkout-server-sdk');
 const mongoose = require('mongoose');
 const { emitNotificationToUser, emitRefresh } = require('../socket.js');
 const paginateQuery = require('../utils/paginationHelper');
+const { escapeRegex } = require('../utils/brokerHelpers');
 const { syncTaskQuotationLink } = require('../services/quotationTaskMatchingService');
 const {
   buildCompletedPaidQuery,
@@ -39,6 +40,7 @@ const { resolveTaskLocation } = require('../services/mapboxGeocodeService');
 const {
   findActiveBlock,
   applyBlockedMatch,
+  recordBlockedOrder,
   notifyAdminsBlockedCustomer,
 } = require('../services/blockedCustomerService');
 
@@ -710,6 +712,7 @@ async function createDirectLinkedAdditionalTaskFromItems({
   const childBlockedMatch = await findActiveBlock(childTask);
   if (applyBlockedMatch(childTask, childBlockedMatch)) {
     await childTask.save();
+    await recordBlockedOrder(childTask._id, childTask.blockedCustomerId);
     try {
       await notifyAdminsBlockedCustomer(childTask);
     } catch (notificationError) {
@@ -2306,6 +2309,9 @@ const taskCtrl = {
       if (claimedHoldId) {
         await bookingOffer.attachTask(claimedHoldId, savedTask._id);
       }
+      if (savedTask.blockedCustomer) {
+        await recordBlockedOrder(savedTask._id, savedTask.blockedCustomerId);
+      }
 
       try {
         const linkResult = await syncTaskQuotationLink(savedTask);
@@ -2608,7 +2614,7 @@ const taskCtrl = {
       const { data: tasks, meta } = await paginateQuery(
         Task,
         req.query,
-        ['paymentStatus', 'taskStatus', 'date', 'createdAt', 'orderNumber', 'quotationId', 'trafficSource'], // filters
+        ['paymentStatus', 'taskStatus', 'date', 'createdAt', 'orderNumber', 'quotationId', 'trafficSource', 'blockedCustomer'], // filters
         [
           'firstName',
           'lastName',
@@ -2669,13 +2675,13 @@ const taskCtrl = {
   updateBusinessCustomerMeta: async (req, res) => {
     try {
       const { taskId } = req.params;
-      const { note, followUp, industry, call } = req.body;
+      const { note, followUp, industry, call, businessThankYou } = req.body;
 
       if (!mongoose.Types.ObjectId.isValid(taskId)) {
         return res.status(400).json({ message: 'Invalid task ID.' });
       }
 
-      const task = await Task.findById(taskId).select('isBusinessEmail');
+      const task = await Task.findById(taskId).select('isBusinessEmail email businessThankYouSent');
       if (!task) {
         return res.status(404).json({ message: 'Task not found.' });
       }
@@ -2686,6 +2692,13 @@ const taskCtrl = {
         });
       }
 
+      // Once the thank-you has gone out it can't be re-queued or unticked.
+      if (businessThankYou !== undefined && task.businessThankYouSent) {
+        return res.status(409).json({
+          message: 'Thank-you email has already been sent to this customer.',
+        });
+      }
+
       const update = {};
       if (note !== undefined) update.note = String(note).trim();
       if (followUp !== undefined) update.followUp = String(followUp).trim();
@@ -2693,17 +2706,41 @@ const taskCtrl = {
       if (call !== undefined) {
         update.call = call === true || call === 'true';
       }
+      if (businessThankYou !== undefined) {
+        update.businessThankYou = businessThankYou === true || businessThankYou === 'true';
+        // Remember which order was ticked: the email uses this order's details.
+        update.businessThankYouPicked = update.businessThankYou;
+      }
 
       if (Object.keys(update).length === 0) {
         return res.status(400).json({
           message:
-            'At least one of note, followUp, industry, or call is required.',
+            'At least one of note, followUp, industry, call, or businessThankYou is required.',
         });
       }
 
       const updatedTask = await Task.findByIdAndUpdate(taskId, update, {
         new: true,
       });
+
+      // The thank-you goes to an email address, not an order: tick/untick every
+      // not-yet-sent order sharing this email so they stay in step.
+      const email = task.email ? String(task.email).trim() : '';
+      if (update.businessThankYou !== undefined && email) {
+        await Task.updateMany(
+          {
+            _id: { $ne: task._id },
+            email: new RegExp(`^\\s*${escapeRegex(email)}\\s*$`, 'i'),
+            businessThankYouSent: { $ne: true },
+          },
+          {
+            $set: {
+              businessThankYou: update.businessThankYou,
+              businessThankYouPicked: false,
+            },
+          },
+        );
+      }
 
       res.status(200).json({
         message: 'Business customer metadata updated successfully.',
@@ -4317,7 +4354,7 @@ const taskCtrl = {
       delete updates.blockedReason;
       delete updates.blockedCustomerId;
 
-      const identityFields = ['email', 'phoneNumber', 'phoneNumber2', 'collectionAddress'];
+      const identityFields = ['email', 'phoneNumber', 'phoneNumber2', 'collectionAddress', 'postcode'];
       const identityChanged = identityFields.some((field) =>
         Object.prototype.hasOwnProperty.call(updates, field),
       );
@@ -4329,6 +4366,7 @@ const taskCtrl = {
           phoneNumber2: updates.phoneNumber2 !== undefined ? updates.phoneNumber2 : oldTask.phoneNumber2,
           collectionAddress:
             updates.collectionAddress !== undefined ? updates.collectionAddress : oldTask.collectionAddress,
+          postcode: updates.postcode !== undefined ? updates.postcode : oldTask.postcode,
         };
         const blockedMatch = await findActiveBlock(nextIdentity);
         applyBlockedMatch(updates, blockedMatch);
@@ -4349,6 +4387,10 @@ const taskCtrl = {
         { $set: updates },
         { new: true },
       );
+
+      if (identityChanged && updatedTask) {
+        await recordBlockedOrder(updatedTask._id, updatedTask.blockedCustomerId);
+      }
 
       if (notifyBlocked && updatedTask) {
         try {

@@ -16,6 +16,7 @@ const {
   moveToTrash,
   untrashMessage,
   getAttachment,
+  getAttachmentPreview,
   batchModifyMessages,
   batchDeleteMessages,
   listLabels,
@@ -46,6 +47,7 @@ const { llmOrderForThread } = require('../services/llmOrderService');
 const {
   getQuoteItemsForThread,
   saveQuoteItemsForThread,
+  resolveQuoteItemChange,
 } = require('../services/threadQuoteItemsService');
 const {
   createReplyLog,
@@ -670,7 +672,8 @@ const gmailCtrl = {
   getAttachment: async (req, res) => {
     try {
       const { id, attachmentId } = req.params;
-      const attachment = await getAttachment(req.user._id, id, attachmentId);
+      const load = req.query.preview === '1' ? getAttachmentPreview : getAttachment;
+      const attachment = await load(req.user._id, id, attachmentId);
       res.json({ success: true, attachment });
     } catch (error) {
       res.status(500).json({ success: false, message: 'Failed to fetch attachment', error: error.message });
@@ -1041,6 +1044,7 @@ const gmailCtrl = {
         success: true,
         threadId: req.params.id,
         quoteItems: saved?.quoteItems || [],
+        quoteChanges: saved?.quoteChanges || [],
         messageId: saved?.messageId || null,
         updatedAt: saved?.updatedAt || null,
       });
@@ -1077,15 +1081,38 @@ const gmailCtrl = {
         success: true,
         threadId: saved.threadId,
         quoteItems: saved.quoteItems,
+        quoteChanges: saved.quoteChanges,
         messageId: saved.messageId,
         updatedAt: saved.updatedAt,
       });
     } catch (error) {
-      const status = error.status === 400 ? 400 : 500;
+      const status = [400, 409].includes(error.status) ? error.status : 500;
       res.status(status).json({
         success: false,
         message: error.message || 'Failed to save quote items',
         error: error.message,
+      });
+    }
+  },
+
+  /** Accept or ignore one change the customer made. Body: { key, to, action }. */
+  resolveThreadQuoteItemChange: async (req, res) => {
+    try {
+      const { key, to, action } = req.body || {};
+      const saved = await resolveQuoteItemChange(req.params.id, { key, to, action });
+      res.json({
+        success: true,
+        threadId: saved.threadId,
+        quoteItems: saved.quoteItems,
+        quoteChanges: saved.quoteChanges,
+      });
+    } catch (error) {
+      const status = [400, 409].includes(error.status) ? error.status : 500;
+      res.status(status).json({
+        success: false,
+        message: error.message || 'Failed to update the quote items',
+        error: error.message,
+        ...(error.current ? { quoteChanges: error.current.quoteChanges } : {}),
       });
     }
   },
