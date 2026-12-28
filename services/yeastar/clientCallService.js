@@ -64,18 +64,22 @@ async function findClientNumber(user, taskId) {
 }
 
 /**
- * Lets the app call the client over the internet: a short login of the extension
- * kept for drivers. It must not be the extension of the office, because signing
- * in with that one could cut off the back office.
+ * The extension the app signs in with. Until drivers have their own, it is the one
+ * of the office: a driver's call can then get in the way of the office's calls.
  */
+async function findDriverLogin() {
+  const own = String(process.env.YEASTAR_DRIVER_SOFTPHONE || '').trim();
+  if (own) return own;
+  const { extension, match } = await yeastar.findConfiguredExtension();
+  return String(match?.email_addr || '').trim() || extension;
+}
+
+/** Lets the app call the client over the internet, with a short login. */
 async function createCallSession({ user, taskId }) {
   const number = await findClientNumber(user, taskId);
   const config = yeastar.getConfig();
-  const username = String(process.env.YEASTAR_DRIVER_SOFTPHONE || '').trim();
-  if (!username || [config.extension, config.softphoneExtension].includes(username)) {
-    throw yeastar.apiError('Calls from the app are not set up yet.', 503);
-  }
   try {
+    const username = await findDriverLogin();
     const { secret } = await yeastar.createSoftphoneSession({
       extension: username,
       expireTime: Math.floor(Date.now() / 1000) + SESSION_SECONDS,

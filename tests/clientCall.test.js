@@ -20,9 +20,10 @@ const query = (value) => ({ select: () => query(value), lean: async () => value 
 
 const TASK = '64b000000000000000000001';
 const TRUCK = '64b0000000000000000000a1';
-let trucks, task, dialled, pbxAnswer, signed;
+let trucks, task, dialled, pbxAnswer, signed, extensions;
 
 const axios = async ({ url, data }) => {
+  if (url.endsWith('/extension/list')) return { data: { ...pbxAnswer, data: extensions } };
   dialled.push({ path: new URL(url).pathname, data });
   return { data: pbxAnswer };
 };
@@ -45,6 +46,10 @@ test.beforeEach(() => {
   task = { _id: TASK, truckId: TRUCK, phoneNumber: '+44 20 7946 0000' };
   dialled = [];
   signed = [];
+  extensions = [
+    { number: '301', email_addr: 'other@example.com' },
+    { number: '302', email_addr: 'office@example.com' },
+  ];
   process.env.YEASTAR_DRIVER_SOFTPHONE = 'driver@example.com';
   pbxAnswer = { errcode: 0, call_id: 'c1' };
 });
@@ -152,12 +157,15 @@ test('gives no login for the job of another van or an unusable number', async ()
   assert.equal(signed.length, 0);
 });
 
-test('never uses the extension of the office for drivers', async () => {
-  for (const value of ['', '302']) {
-    process.env.YEASTAR_DRIVER_SOFTPHONE = value;
-    await assert.rejects(createCallSession({ user: driver(), taskId: TASK }), { status: 503 });
-  }
-  assert.equal(signed.length, 0);
+test('uses the extension of the office until drivers have their own', async () => {
+  delete process.env.YEASTAR_DRIVER_SOFTPHONE;
+  const session = await createCallSession({ user: driver(), taskId: TASK });
+  assert.equal(session.username, 'office@example.com');
+  assert.equal(signed[0].username, 'office@example.com');
+
+  // An extension without an email address signs in with its number.
+  extensions = [{ number: '302', email_addr: '' }];
+  assert.equal((await createCallSession({ user: driver(), taskId: TASK })).username, '302');
 });
 
 test('hides the reason when Yeastar refuses the login', async () => {
