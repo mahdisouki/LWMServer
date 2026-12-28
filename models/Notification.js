@@ -21,6 +21,7 @@ const notificationSchema = new mongoose.Schema({
       "Truck",
       "Unit_Management",
       "Day_Off",
+      "Driver_Availability",
       "Busy_Days",
       "Emails",
       "Quotations",
