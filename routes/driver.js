@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const driverCtrl = require('../controllers/driverCtrl');
+const yeastarCtrl = require('../controllers/yeastarCtrl');
 const { isAuth } = require('../middlewares/auth');
 const { checkRole } = require('../middlewares/role');
 const multer = require('../middlewares/multer');
@@ -56,6 +57,7 @@ const handleMulterError = (multerMiddleware) => {
 
 router.get('/driver', isAuth, driverCtrl.getTasksForDriver);
 router.get('/driver/tasks-by-date', isAuth, driverCtrl.getTasksPerDate);
+router.post('/driver/call-client/:taskId', isAuth, checkRole('Driver', 'Helper'), yeastarCtrl.callClient);
 router.post('/driver/add-tipping-to-truck', isAuth, driverCtrl.addTippingRequestToTruck);
 router.post('/trucks/start/:truckId', isAuth, handleMulterError(multer.array('uploads', 20)), driverCtrl.updateTruckStart);
 router.put('/driver', isAuth, multer.fields([{ name: 'picture', maxCount: 1 }, { name: 'drivingLicenseFront', maxCount: 1 }, { name: 'addressProof', maxCount: 1 }, { name: 'NatInsurance', maxCount: 1 }]), driverCtrl.updateDriverProfile);

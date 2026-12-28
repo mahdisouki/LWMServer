@@ -200,7 +200,7 @@ function normalizeCallee(value) {
   return callee;
 }
 
-async function dial({ callee, caller, autoAnswer }) {
+async function dial({ callee, caller, autoAnswer, dialPermission }) {
   const config = getConfig();
   const from = String(caller || config.extension).trim();
   const to = normalizeCallee(callee);
@@ -210,6 +210,8 @@ async function dial({ callee, caller, autoAnswer }) {
     data: {
       caller: from,
       callee: to,
+      // Lets an outside number call out with the rights of this extension.
+      ...(dialPermission ? { dial_permission: dialPermission } : {}),
       auto_answer: autoAnswer ? 'yes' : 'no',
     },
   });

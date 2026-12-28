@@ -1,5 +1,6 @@
 const yeastar = require('../services/yeastar/yeastarService');
 const yeastarRecordings = require('../services/yeastar/yeastarRecordingService');
+const { callClient } = require('../services/yeastar/clientCallService');
 
 function handleError(res, err, fallback = 'Yeastar error') {
   const status = err.status || err.statusCode || 500;
@@ -59,6 +60,16 @@ exports.listExtensions = async (req, res) => {
       total: result.total,
       extensions: result.extensions,
     });
+  } catch (err) {
+    return handleError(res, err);
+  }
+};
+
+/** A driver or helper calls the client of one of their jobs. */
+exports.callClient = async (req, res) => {
+  try {
+    await callClient({ user: req.user, taskId: req.params.taskId });
+    return res.json({ success: true });
   } catch (err) {
     return handleError(res, err);
   }
