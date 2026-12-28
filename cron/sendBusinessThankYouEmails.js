@@ -10,6 +10,8 @@ const sendBusinessThankYouEmail = require('../utils/sendBusinessThankYouEmail');
  */
 const LONDON_TZ = 'Europe/London';
 const PAGE_SIZE = 50;
+const EMAIL_FIELDS =
+  'email firstName lastName orderNumber bussinessName businessThankYouSent collectionAddress postcode date';
 
 function normalizeEmail(email) {
   return email ? String(email).trim().toLowerCase() : '';
@@ -94,9 +96,7 @@ async function sendScheduledBusinessThankYouEmails() {
       const page = await Task.find(pendingFilter(afterId))
         .sort({ _id: 1 })
         .limit(PAGE_SIZE)
-        .select(
-          'email firstName lastName orderNumber bussinessName businessThankYouSent collectionAddress postcode date',
-        );
+        .select(EMAIL_FIELDS);
 
       if (!page.length) break;
 
@@ -154,10 +154,18 @@ async function sendScheduledBusinessThankYouEmails() {
         }
 
         try {
-          await sendBusinessThankYouEmail(task);
+          // Use the order the admin ticked. Rows ticked before that was recorded
+          // have no picked order, so they fall back to the current one.
+          const pickedTask = await Task.findOne({
+            _id: { $in: claimedIds },
+            businessThankYouPicked: true,
+          }).select(EMAIL_FIELDS);
+          const emailTask = pickedTask || task;
+
+          await sendBusinessThankYouEmail(emailTask);
           processedCustomers.add(emailNormalized);
           emailsSent++;
-          console.log(`[Business Thank You] Sent to ${task.email} for task ${task.orderNumber}`);
+          console.log(`[Business Thank You] Sent to ${emailTask.email} for task ${emailTask.orderNumber}`);
         } catch (error) {
           console.error(`[Business Thank You] Error sending to ${task.email} for task ${task.orderNumber}:`, error);
           try {

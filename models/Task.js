@@ -257,6 +257,8 @@ const taskSchema = new Schema(
     call: { type: Boolean, default: false },
     /** Admin tick in the business emails list. Cron sends the thank-you once this is on. */
     businessThankYou: { type: Boolean, default: false },
+    /** The order the admin actually ticked; its details are used in the email. */
+    businessThankYouPicked: { type: Boolean, default: false },
     businessThankYouSent: { type: Boolean, default: false },
     businessThankYouSentAt: { type: Date },
     additionalNotes: { type: String, required: false },

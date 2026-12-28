@@ -2708,6 +2708,8 @@ const taskCtrl = {
       }
       if (businessThankYou !== undefined) {
         update.businessThankYou = businessThankYou === true || businessThankYou === 'true';
+        // Remember which order was ticked: the email uses this order's details.
+        update.businessThankYouPicked = update.businessThankYou;
       }
 
       if (Object.keys(update).length === 0) {
@@ -2731,7 +2733,12 @@ const taskCtrl = {
             email: new RegExp(`^\\s*${escapeRegex(email)}\\s*$`, 'i'),
             businessThankYouSent: { $ne: true },
           },
-          { $set: { businessThankYou: update.businessThankYou } },
+          {
+            $set: {
+              businessThankYou: update.businessThankYou,
+              businessThankYouPicked: false,
+            },
+          },
         );
       }
 
