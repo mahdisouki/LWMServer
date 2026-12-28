@@ -3,6 +3,9 @@ const Task = require('../../models/Task');
 const Truck = require('../../models/Truck');
 const yeastar = require('./yeastarService');
 
+/** Long enough to sign in; an established call does not need the login any more. */
+const SESSION_SECONDS = 5 * 60;
+
 const REPEAT_MS = 15 * 1000;
 
 /** When each user last asked for a call, so that a second tap does not start another one. */
@@ -51,6 +54,39 @@ async function findJobOfUser(userId, taskId) {
   return isTheirs ? task : null;
 }
 
+/** The client's number, only for a job on a van of this user. */
+async function findClientNumber(user, taskId) {
+  const task = await findJobOfUser(user._id, taskId);
+  if (!task) throw yeastar.apiError('This job is not on your van.', 404);
+  const number = phoneToDial(task.phoneNumber);
+  if (!number) throw yeastar.apiError('The phone number of this client cannot be called.', 400);
+  return number;
+}
+
+/**
+ * Lets the app call the client over the internet: a short login of the extension
+ * kept for drivers. It must not be the extension of the office, because signing
+ * in with that one could cut off the back office.
+ */
+async function createCallSession({ user, taskId }) {
+  const number = await findClientNumber(user, taskId);
+  const config = yeastar.getConfig();
+  const username = String(process.env.YEASTAR_DRIVER_SOFTPHONE || '').trim();
+  if (!username || [config.extension, config.softphoneExtension].includes(username)) {
+    throw yeastar.apiError('Calls from the app are not set up yet.', 503);
+  }
+  try {
+    const { secret } = await yeastar.createSoftphoneSession({
+      extension: username,
+      expireTime: Math.floor(Date.now() / 1000) + SESSION_SECONDS,
+    });
+    return { username, secret, host: new URL(config.baseUrl).hostname, port: 443, number };
+  } catch (err) {
+    console.error('[Yeastar] driver login failed:', err.message);
+    throw yeastar.apiError('The office phone line did not answer.', 502);
+  }
+}
+
 /**
  * Yeastar rings the user's own phone. When they answer, it rings the client of
  * the job and connects both. The client's number comes from the job, never from
@@ -58,15 +94,12 @@ async function findJobOfUser(userId, taskId) {
  */
 async function callClient({ user, taskId }) {
   const userId = String(user._id);
-  const task = await findJobOfUser(user._id, taskId);
-  if (!task) throw yeastar.apiError('This job is not on your van.', 404);
+  const callee = await findClientNumber(user, taskId);
 
   const caller = phoneToDial(user.phoneNumber);
   if (!caller) {
     throw yeastar.apiError('The phone number in your profile cannot be called. Ask the office to correct it.', 400);
   }
-  const callee = phoneToDial(task.phoneNumber);
-  if (!callee) throw yeastar.apiError('The phone number of this client cannot be called.', 400);
 
   if (Date.now() - (lastCalls.get(userId) || 0) < REPEAT_MS) {
     throw yeastar.apiError('A call was just started. Wait for your phone to ring.', 429);
@@ -88,4 +121,4 @@ async function callClient({ user, taskId }) {
   }
 }
 
-module.exports = { callClient };
+module.exports = { callClient, createCallSession };

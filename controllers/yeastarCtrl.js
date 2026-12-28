@@ -1,6 +1,6 @@
 const yeastar = require('../services/yeastar/yeastarService');
 const yeastarRecordings = require('../services/yeastar/yeastarRecordingService');
-const { callClient } = require('../services/yeastar/clientCallService');
+const { callClient, createCallSession } = require('../services/yeastar/clientCallService');
 
 function handleError(res, err, fallback = 'Yeastar error') {
   const status = err.status || err.statusCode || 500;
@@ -70,6 +70,17 @@ exports.callClient = async (req, res) => {
   try {
     await callClient({ user: req.user, taskId: req.params.taskId });
     return res.json({ success: true });
+  } catch (err) {
+    return handleError(res, err);
+  }
+};
+
+/** The login with which the app calls the client of a job over the internet. */
+exports.clientCallSession = async (req, res) => {
+  try {
+    const session = await createCallSession({ user: req.user, taskId: req.params.taskId });
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, session });
   } catch (err) {
     return handleError(res, err);
   }
