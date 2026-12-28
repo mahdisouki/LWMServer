@@ -276,6 +276,7 @@ router.post('/threads/:id/suggest-reply', ...requireAdmin, gmailCtrl.suggestRepl
 router.post('/threads/:id/llmorder', ...requireAdmin, gmailCtrl.llmOrder);
 router.get('/threads/:id/quote-items', ...requireAdmin, gmailCtrl.getThreadQuoteItems);
 router.put('/threads/:id/quote-items', ...requireAdmin, gmailCtrl.saveThreadQuoteItems);
+router.post('/threads/:id/quote-items/changes', ...requireAdmin, gmailCtrl.resolveThreadQuoteItemChange);
 router.post(
   '/threads/:id/suggest-reply/test',
   ...requireAdmin,

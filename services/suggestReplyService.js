@@ -4,13 +4,15 @@ const {
   getSuggestReplyThreadContext,
   getLatestMessageIdInThread,
 } = require('./gmailService');
+const { classifyAndStoreThread } = require('./emailClassifierService');
 const { detectItemsFromGmailMessage } = require('./detectionAiService');
 const {
-  mergeSuggestReplyItems,
+  getKnownItemNames,
+  recordSuggestedItems,
   normalizeQuoteItems,
   enrichDetectionPricesFromCatalogue,
 } = require('./threadQuoteItemsService');
-const { runPythonHigh } = require('./pythonPriorityQueue');
+const { runPythonHigh, runPythonLow, runUrgent } = require('./pythonPriorityQueue');
 
 const PYTHON_SERVER = (
   process.env.PYTHON_SERVER || 'http://localhost:8001'
@@ -18,8 +20,10 @@ const PYTHON_SERVER = (
 
 const SUGGEST_REPLY_URL = `${PYTHON_SERVER}/suggest_reply`;
 
+// Longer than Python's own 120 s limit for the model. Giving up earlier does not stop
+// Python: it keeps the model busy while the queue already sends it the next request.
 const SUGGEST_REPLY_TIMEOUT_MS =
-  Number(process.env.SUGGEST_REPLY_TIMEOUT_MS) || 60000;
+  Number(process.env.SUGGEST_REPLY_TIMEOUT_MS) || 150000;
 
 /** Trailing vision note Node used to append — vision belongs in detectedItems. */
 const PHOTO_NOTE_RE = /\s*\d+\s+photos?\s+have\s+been\s+sent\.?\s*$/i;
@@ -66,11 +70,17 @@ function buildContentMainForSuggest(contentMain, _photoCount) {
 
 async function callPythonSuggestReply(pythonPayload, fallbackCategory, messageContext) {
   // High priority on shared Python gate (ahead of classify).
-  const res = await runPythonHigh(() =>
-    axios.post(SUGGEST_REPLY_URL, pythonPayload, {
+  const queuedAt = Date.now();
+  let startedAt = queuedAt;
+  const res = await runPythonHigh(() => {
+    startedAt = Date.now();
+    return axios.post(SUGGEST_REPLY_URL, pythonPayload, {
       headers: { 'Content-Type': 'application/json' },
       timeout: SUGGEST_REPLY_TIMEOUT_MS,
-    })
+    });
+  });
+  console.log(
+    `[Suggest Reply] queue ${startedAt - queuedAt} ms, python ${Date.now() - startedAt} ms`
   );
 
   // Raw Python engine body — before any Node normalize / merge.
@@ -96,6 +106,7 @@ async function callPythonSuggestReply(pythonPayload, fallbackCategory, messageCo
       collection_side: data.collection_side ?? null,
       needs_dismantling: Boolean(data.needs_dismantling),
       extraction_method: data.extraction_method ?? null,
+      withdrawn_items: data.withdrawn_items || [],
       unmatched_items: Array.isArray(data.unmatched_items)
         ? data.unmatched_items
         : [],
@@ -137,12 +148,27 @@ async function callPythonSuggestReply(pythonPayload, fallbackCategory, messageCo
   };
 }
 
-async function getCategoryForThread(_adminId, threadId) {
+async function getCategoryForThread(adminId, threadId, { classifyIfMissing }) {
   const classification = await ThreadClassification.findOne({
     threadId,
     status: 'done',
   }).lean();
-  return classification?.aiCategory || 'other';
+  if (classification?.aiCategory) return classification.aiCategory;
+  if (!classifyIfMissing) return 'other';
+
+  // A quote sent as "other" would get no items and prices, so this one cannot wait.
+  try {
+    const stored = await classifyAndStoreThread(adminId, threadId, {
+      urgent: true,
+    });
+    return stored?.aiCategory || 'other';
+  } catch (err) {
+    console.warn(
+      `[Suggest Reply] classification failed for thread ${threadId}, using "other":`,
+      err.message
+    );
+    return 'other';
+  }
 }
 
 const OUTBOUND_FROM_LABEL = 'LWM / Support';
@@ -256,31 +282,33 @@ function isOutboundFromAddress(fromAddress, businessEmail) {
 async function buildSuggestReplyPythonPayloadForThread(
   adminId,
   threadId,
-  messageId
+  messageId,
+  { classifyIfMissing = false, photoMessageIds = [messageId] } = {}
 ) {
   const ctx = await getSuggestReplyThreadContext(adminId, threadId, messageId);
-  const category = await getCategoryForThread(adminId, ctx.threadId);
+  const category = await getCategoryForThread(adminId, ctx.threadId, {
+    classifyIfMissing,
+  });
 
-  const targetGmailMessage = (ctx.messagesThroughTarget || []).find(
-    (m) => m.id === ctx.messageId
+  const photoMessages = (ctx.messagesThroughTarget || []).filter((m) =>
+    photoMessageIds.includes(m.id)
   );
 
-  let detectedItems = [];
-  let visionItems = [];
+  const detectedItems = [];
+  const visionItems = [];
   let detectionImageCount = Number(ctx.target?.photoCount) || 0;
 
-  if (targetGmailMessage) {
-    const detection = await detectItemsFromGmailMessage(
-      adminId,
-      targetGmailMessage
-    );
+  for (const message of photoMessages) {
+    const detection = await detectItemsFromGmailMessage(adminId, message);
     // Slim shape for Python (name/count only).
-    detectedItems = detection.items?.length
-      ? detection.items
-      : (detection.labels || []).map((name) => ({ name, count: 1 }));
-    visionItems = Array.isArray(detection.visionItems)
-      ? detection.visionItems
-      : [];
+    detectedItems.push(
+      ...(detection.items?.length
+        ? detection.items
+        : (detection.labels || []).map((name) => ({ name, count: 1 })))
+    );
+    visionItems.push(
+      ...(Array.isArray(detection.visionItems) ? detection.visionItems : [])
+    );
     detectionImageCount = Math.max(
       detectionImageCount,
       Number(detection.imageCount) || 0
@@ -343,8 +371,14 @@ async function mergeItemsForClient(pythonItems, visionItems) {
 }
 
 async function suggestReplyForTargetMessage(adminId, threadId, messageId) {
+  const startedAt = Date.now();
   const { payload, ctx, category, visionItems } =
-    await buildSuggestReplyPythonPayloadForThread(adminId, threadId, messageId);
+    await buildSuggestReplyPythonPayloadForThread(adminId, threadId, messageId, {
+      classifyIfMissing: true,
+    });
+  console.log(`[Suggest Reply] gmail + category + photos ${Date.now() - startedAt} ms`);
+
+  if (category === 'quote') payload.knownItems = await getKnownItemNames(ctx.threadId);
 
   const suggestion = await callPythonSuggestReply(payload, category, {
     from: payload.message.from,
@@ -354,17 +388,25 @@ async function suggestReplyForTargetMessage(adminId, threadId, messageId) {
 
   const resolvedCategory = suggestion.category || category;
 
-  // Quote: merge python + detection (deduped), persist full set, return saved list.
+  // Quote: fill an empty list, else return the staff list with the customer's changes beside it.
   if (resolvedCategory === 'quote') {
     const pythonItems = Array.isArray(suggestion.items) ? suggestion.items : [];
     let items = await mergeItemsForClient(pythonItems, visionItems);
+    let quoteChanges = [];
+    let listFilled = false;
     try {
-      const saved = await mergeSuggestReplyItems(
-        ctx.threadId,
-        ctx.messageId,
-        items
-      );
-      if (saved?.quoteItems) items = saved.quoteItems;
+      const saved = await recordSuggestedItems(ctx.threadId, {
+        messageId: ctx.messageId,
+        messageAt: newestMessageAt(ctx),
+        items: [...tagPythonItems(pythonItems), ...visionItems],
+        incomplete: Boolean(suggestion.llm_error),
+        withdrawn: suggestion.withdrawn_items,
+      });
+      if (saved?.quoteItems) {
+        items = saved.quoteItems;
+        quoteChanges = saved.quoteChanges;
+        listFilled = saved.listFilled;
+      }
     } catch (err) {
       console.warn(
         `[Suggest Reply] Failed to persist quote items for thread ${ctx.threadId}:`,
@@ -375,6 +417,8 @@ async function suggestReplyForTargetMessage(adminId, threadId, messageId) {
     return {
       ...suggestion,
       items,
+      quoteChanges,
+      listFilled,
       inReplyToMessageId: ctx.messageId,
     };
   }
@@ -387,11 +431,52 @@ async function suggestReplyForTargetMessage(adminId, threadId, messageId) {
   };
 }
 
+function isCustomerMessage(message) {
+  const address = extractEmailAddressFromHeader(message.from);
+  return Boolean(address) && !isOutboundFromAddress(address);
+}
+
+/** Date of the newest email in the conversation sent to Python. */
+function newestMessageAt(ctx) {
+  return Number(ctx.threadHistory?.at(-1)?.internalDate) || 0;
+}
+
+/**
+ * Background check of a whole quote thread. Python and the queue let staff requests go
+ * first. `photoMessageIds`: new emails whose photos were not looked at yet.
+ */
+async function checkQuoteThread(adminId, threadId, photoMessageIds) {
+  const messageId = await getLatestMessageIdInThread(adminId, threadId);
+  const { payload, ctx, visionItems } =
+    await buildSuggestReplyPythonPayloadForThread(adminId, threadId, messageId, {
+      photoMessageIds,
+    });
+  payload.knownItems = await getKnownItemNames(ctx.threadId);
+  const { data } = await runPythonLow((signal) =>
+    axios.post(
+      SUGGEST_REPLY_URL,
+      { ...payload, background: true },
+      { signal, timeout: SUGGEST_REPLY_TIMEOUT_MS }
+    )
+  );
+  if (!Array.isArray(data?.items)) {
+    throw new Error(`no item list in the answer (category ${data?.category})`);
+  }
+  return recordSuggestedItems(ctx.threadId, {
+    messageAt: newestMessageAt(ctx),
+    items: [...tagPythonItems(data.items), ...visionItems],
+    incomplete: Boolean(data.llm_error),
+    withdrawn: data.withdrawn_items || [],
+  });
+}
+
 /** Uses messageId when provided; otherwise newest message in thread. */
 async function suggestReplyForThread(adminId, threadId, messageId) {
   const targetMessageId =
     messageId || (await getLatestMessageIdInThread(adminId, threadId));
-  return suggestReplyForTargetMessage(adminId, threadId, targetMessageId);
+  return runUrgent(() =>
+    suggestReplyForTargetMessage(adminId, threadId, targetMessageId)
+  );
 }
 
 /** Suggest reply for a specific message + all prior messages in thread. */
@@ -401,11 +486,15 @@ async function suggestReplyForMessage(adminId, threadId, messageId) {
     err.status = 400;
     throw err;
   }
-  return suggestReplyForTargetMessage(adminId, threadId, messageId);
+  return runUrgent(() =>
+    suggestReplyForTargetMessage(adminId, threadId, messageId)
+  );
 }
 
 module.exports = {
   suggestReplyForThread,
   suggestReplyForMessage,
+  checkQuoteThread,
+  isCustomerMessage,
   buildSuggestReplyPythonPayloadForThread,
 };

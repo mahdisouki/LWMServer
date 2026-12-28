@@ -9,7 +9,7 @@ const {
   getThreadLatestListItem,
   getThreadMessageCount,
 } = require('./gmailService');
-const { runPythonLow } = require('./pythonPriorityQueue');
+const { runPythonHigh, runPythonLow } = require('./pythonPriorityQueue');
 
 const PYTHON_SERVER = (
   process.env.PYTHON_SERVER || 'http://localhost:8001'
@@ -18,6 +18,14 @@ const PYTHON_SERVER = (
 const CLASSIFIER_URL = `${PYTHON_SERVER}/tools/classify_email`;
 
 const CLASSIFIER_TIMEOUT_MS = Number(process.env.EMAIL_CLASSIFIER_TIMEOUT_MS) || 30000;
+
+/** Python or its model cannot be reached: nothing is wrong with the email itself. */
+function isModelUnavailable(err) {
+  return (
+    [502, 503, 504].includes(err?.response?.status) ||
+    ['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND'].includes(err?.code)
+  );
+}
 
 function extractEmailAddress(fromHeader) {
   if (!fromHeader) return null;
@@ -67,9 +75,17 @@ async function classifyEmailViaPython({
   contentMain,
   snippet = null,
   from_address = null,
+  urgent = false,
+  findStored = null,
 }) {
-  // Low priority — yields to suggest_reply / order_llm on the shared Python gate.
-  return runPythonLow(async () => {
+  // Low priority — stopped and run again later when suggest_reply / order_llm need Python.
+  // urgent: staff are waiting for this category.
+  const run = urgent ? runPythonHigh : runPythonLow;
+  return run(async (signal) => {
+    // It may have been classified while this job waited
+    const stored = findStored ? await findStored() : null;
+    if (stored) return { stored };
+
     const res = await axios.post(
       CLASSIFIER_URL,
       {
@@ -77,8 +93,10 @@ async function classifyEmailViaPython({
         contentMain: contentMain || '',
         snippet,
         from_address,
+        urgent,
       },
       {
+        signal,
         headers: { 'Content-Type': 'application/json' },
         timeout: CLASSIFIER_TIMEOUT_MS,
       }
@@ -126,6 +144,7 @@ function saveQuoteEmailImagesForLabeling(adminId, { threadId, messageId, custome
 
 /**
  * Classify one thread (oldest message) and upsert Mongo. Skips if already done unless force.
+ * urgent: staff are waiting for the category (runs ahead of other classifications).
  */
 async function classifyAndStoreThread(adminId, threadId, options = {}) {
   const force = Boolean(options.force);
@@ -157,7 +176,12 @@ async function classifyAndStoreThread(adminId, threadId, options = {}) {
       contentMain: classifyPayload.contentMain,
       snippet: classifyPayload.snippet || null,
       from_address,
+      urgent: Boolean(options.urgent),
+      findStored: force
+        ? null
+        : () => ThreadClassification.findOne({ threadId, status: 'done' }).lean(),
     });
+    if (result.stored?.aiCategory) return formatClassificationDoc(result.stored);
     aiCategory = result.category;
     confidence = result.confidence;
     reason = result.reason;
@@ -167,6 +191,8 @@ async function classifyAndStoreThread(adminId, threadId, options = {}) {
       `[emailClassifier] Python classify failed thread ${threadId}:`,
       err.message
     );
+    // Store nothing: the caller tries again when the model is back
+    if (isModelUnavailable(err)) throw err;
   }
 
   const doc = await ThreadClassification.findOneAndUpdate(
@@ -526,6 +552,7 @@ async function listMessagesByAiCategory(options = {}) {
 
 module.exports = {
   classifyEmailViaPython,
+  isModelUnavailable,
   classifyAndStoreThread,
   refreshThreadListSnapshot,
   getClassificationMapForThreads,

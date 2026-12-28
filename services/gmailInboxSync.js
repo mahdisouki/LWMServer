@@ -1,5 +1,6 @@
 const { pollNewMessages } = require('./gmailService');
 const { enrichNewMessagesWithAiCategory } = require('./emailClassifierService');
+const { enqueueQuoteChecks } = require('./quoteCheckWorker');
 
 const adminSyncState = new Map();
 
@@ -74,6 +75,13 @@ async function pollNewMessagesWithClassification(adminId, options = {}) {
         adminId,
         messages
       );
+
+      try {
+        await enqueueQuoteChecks(adminId, enriched);
+      } catch (err) {
+        // The new emails must still reach the inbox; a staff click finds the same changes
+        console.error('[Quote check] could not queue new emails:', err.message);
+      }
 
       if (externalOnBatch) {
         await externalOnBatch(enriched, meta);

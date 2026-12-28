@@ -8,7 +8,7 @@ const { buildSuggestReplyPythonPayloadForThread } = require('./suggestReplyServi
 const {
   extractUploadedItemImageUrlsFromHtml,
 } = require('./detectionAiService');
-const { runPythonHigh } = require('./pythonPriorityQueue');
+const { runPythonHigh, runUrgent } = require('./pythonPriorityQueue');
 
 const PYTHON_SERVER = (
   process.env.PYTHON_SERVER || 'http://localhost:8001'
@@ -16,8 +16,9 @@ const PYTHON_SERVER = (
 
 const LLM_ORDER_URL = `${PYTHON_SERVER}/order_llm`;
 
+// Longer than Python's own 120 s limit for the model, see SUGGEST_REPLY_TIMEOUT_MS.
 const LLM_ORDER_TIMEOUT_MS =
-  Number(process.env.LLM_ORDER_TIMEOUT_MS) || 60000;
+  Number(process.env.LLM_ORDER_TIMEOUT_MS) || 150000;
 
 function filenameFromImageUrl(url) {
   try {
@@ -301,7 +302,9 @@ async function llmOrderForTargetMessage(adminId, threadId, messageId, items = []
 async function llmOrderForThread(adminId, threadId, messageId, items = []) {
   const targetMessageId =
     messageId || (await getLatestMessageIdInThread(adminId, threadId));
-  return llmOrderForTargetMessage(adminId, threadId, targetMessageId, items);
+  return runUrgent(() =>
+    llmOrderForTargetMessage(adminId, threadId, targetMessageId, items)
+  );
 }
 
 module.exports = {

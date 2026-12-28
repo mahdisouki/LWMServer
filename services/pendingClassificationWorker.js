@@ -12,6 +12,13 @@ const DRAIN_GAP_MS = (() => {
   return 250;
 })();
 
+/** Pause before trying again when the model is down. */
+const OUTAGE_RETRY_MS = (() => {
+  const n = Number(process.env.PENDING_CLASSIFY_OUTAGE_RETRY_MS);
+  if (Number.isFinite(n) && n >= 1) return Math.floor(n);
+  return 60000;
+})();
+
 let draining = false;
 let drainTimer = null;
 let started = false;
@@ -51,21 +58,26 @@ function scheduleDrain(delayMs = 50) {
   }, delayMs);
 }
 
-async function claimNextPending() {
+async function claimNextPending(skipIds) {
   return PendingClassification.findOneAndUpdate(
-    { status: 'pending' },
+    { status: 'pending', _id: { $nin: skipIds } },
     { $set: { status: 'processing', updatedAt: new Date() } },
     { sort: { createdAt: 1 }, new: true }
   );
 }
 
+/** Returns false when the model is down and the job must wait. */
 async function processOne(job) {
   const threadId = job.threadId;
   const adminId = job.adminId;
 
+  // Lazy require avoids cycle with emailClassifierService.
+  const {
+    classifyAndStoreThread,
+    isModelUnavailable,
+  } = require('./emailClassifierService');
+
   try {
-    // Lazy require avoids cycle with emailClassifierService.
-    const { classifyAndStoreThread } = require('./emailClassifierService');
     const stored = await classifyAndStoreThread(adminId, threadId);
     if (!stored?.aiCategory || stored.status !== 'done') {
       throw new Error(
@@ -76,6 +88,23 @@ async function processOne(job) {
     await PendingClassification.deleteOne({ _id: job._id });
     console.log(`[PendingClassify] done thread=${threadId}`);
   } catch (err) {
+    if (isModelUnavailable(err)) {
+      // Not a failed attempt: an outage must not use up MAX_ATTEMPTS
+      await PendingClassification.updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            status: 'pending',
+            lastError: err.message || String(err),
+            updatedAt: new Date(),
+          },
+        }
+      );
+      console.warn(
+        `[PendingClassify] model unavailable, thread=${threadId} waits ${OUTAGE_RETRY_MS} ms`
+      );
+      return false;
+    }
     const attempts = (Number(job.attempts) || 0) + 1;
     const failed = attempts >= MAX_ATTEMPTS;
     await PendingClassification.updateOne(
@@ -94,18 +123,21 @@ async function processOne(job) {
       err.message
     );
   }
+  return true;
 }
 
 async function drainPendingClassifications() {
   if (draining) return;
   draining = true;
+  // Emails waiting for the model; the others may match a rule, which needs no model
+  const waiting = [];
 
   try {
     while (true) {
-      const job = await claimNextPending();
+      const job = await claimNextPending(waiting);
       if (!job) break;
 
-      await processOne(job);
+      if (!(await processOne(job))) waiting.push(job._id);
 
       if (DRAIN_GAP_MS > 0) {
         await new Promise((r) => setTimeout(r, DRAIN_GAP_MS));
@@ -117,7 +149,9 @@ async function drainPendingClassifications() {
     const stillPending = await PendingClassification.exists({
       status: 'pending',
     });
-    if (stillPending) scheduleDrain(DRAIN_GAP_MS || 50);
+    if (stillPending) {
+      scheduleDrain(waiting.length ? OUTAGE_RETRY_MS : DRAIN_GAP_MS || 50);
+    }
   }
 }
 
