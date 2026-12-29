@@ -7,7 +7,7 @@ const POPULARITY_STALE_MS = 35 * 24 * 60 * 60 * 1000;
 
 const paidTaskItemMatch = {
   paymentStatus: { $in: ['Paid', 'partial_Paid'] },
-  taskStatus: { $ne: 'Cancelled' },
+  taskStatus: { $nin: ['Cancelled', 'Cancelled_Attended'] },
   ...excludeMigratedOrdersFilter,
   'items.standardItemId': { $ne: null },
 };

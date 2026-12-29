@@ -277,7 +277,7 @@ const statsCtrl = {
           const eligibleTasksMatch = {
             date: { $gte: dayStart, $lt: dayEnd },
             paymentStatus: { $ne: 'Failed' },
-            taskStatus: { $ne: 'Cancelled' },
+            taskStatus: { $nin: ['Cancelled', 'Cancelled_Attended'] },
           };
 
           const [tasks, summary, totalTasksCount] = await Promise.all([
