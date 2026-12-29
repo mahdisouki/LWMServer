@@ -38,7 +38,7 @@ function notifyWeekSubmitted(driver, weekStart) {
   );
 }
 
-/** Reminds each active driver who has no record for next week. */
+/** Reminds each active subcontractor owner who has no record for next week. */
 async function remindMissingDrivers(now = new Date()) {
   const weekStart = getNextWeekStart(now);
   const missing = await getMissingDrivers(weekStart);
@@ -58,7 +58,7 @@ async function alertOffice(now = new Date()) {
 
   const names = missing.map((driver) => driver.name).join(', ');
   const notified = await notifyOffice(
-    `${missing.length} driver(s) have not submitted availability for the week starting ${weekStart}: ${names}.`,
+    `${missing.length} subcontractor(s) have not submitted availability for the week starting ${weekStart}: ${names}.`,
     weekStart,
   );
   return { missing: missing.length, notified };

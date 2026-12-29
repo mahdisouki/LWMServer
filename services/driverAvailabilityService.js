@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 const DriverAvailability = require('../models/DriverAvailability');
 const Dayoff = require('../models/Dayoff');
-const { User } = require('../models/User');
+const { User, STAFF_TYPES } = require('../models/User');
 const {
   getWeekDays,
   isValidWeekStart,
@@ -11,11 +11,16 @@ const {
   getDayOffKeys,
 } = require('../utils/availabilityWeek');
 
-// Drivers submit on Saturday only. Set to false to test submissions on another day.
+// Owners submit on Saturday only. Set to false to test submissions on another day.
 const SATURDAY_ONLY = true;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const ACTIVE_DRIVER = { roleType: 'Driver', isStillWorking: { $ne: false } };
+// Same rule as the isSubcontractorOwner middleware. The owner can be a driver or a helper.
+const ACTIVE_OWNER = {
+  staffType: STAFF_TYPES.SUBCONTRACTOR_OWNER,
+  role: { $in: ['Driver', 'Helper'] },
+  isStillWorking: { $ne: false },
+};
 
 function httpError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -144,8 +149,8 @@ async function officeUpdateWeek(driverId, weekStart, days, adminId) {
   const normalized = parseDays(weekStart, days);
   const driver =
     mongoose.isValidObjectId(driverId) &&
-    (await User.findOne({ _id: driverId, ...ACTIVE_DRIVER }).select('_id').lean());
-  if (!driver) throw httpError(404, 'Driver not found');
+    (await User.findOne({ _id: driverId, ...ACTIVE_OWNER }).select('_id').lean());
+  if (!driver) throw httpError(404, 'Subcontractor owner not found');
 
   const save = () =>
     DriverAvailability.findOneAndUpdate(
@@ -163,7 +168,7 @@ async function officeUpdateWeek(driverId, weekStart, days, adminId) {
 
 async function getTeamWeek(weekStart) {
   assertWeekStart(weekStart);
-  const users = await User.find(ACTIVE_DRIVER).select('username firstName lastName').lean();
+  const users = await User.find(ACTIVE_OWNER).select('username firstName lastName').lean();
   const ids = users.map((user) => user._id);
   const [records, dayOffs] = await Promise.all([
     DriverAvailability.find({ driverId: { $in: ids }, weekStart }).lean(),
