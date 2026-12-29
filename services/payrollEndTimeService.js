@@ -6,7 +6,7 @@ const { getAssignedForDayFromRanges } = require('./unitAssignmentLogService');
 const { getMapboxRouteWithTraffic } = require('./routeOptimizerService');
 
 const POST_RUN_BUFFER_MS = 5 * 60 * 1000;
-const IGNORED_TASK_STATUSES = ['Cancelled'];
+const IGNORED_TASK_STATUSES = ['Cancelled', 'Cancelled_Attended'];
 
 /**
  * Calendar date key in the server's local timezone (YYYY-MM-DD).
