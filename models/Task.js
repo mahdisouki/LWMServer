@@ -204,7 +204,7 @@ const taskSchema = new Schema(
     },
     taskStatus: {
       type: String,
-      enum: ["Not_Completed", "Completed", "Cancelled", "On_Hold", "Processing", "New"],
+      enum: ["Not_Completed", "Completed", "Cancelled", "Cancelled_Attended", "On_Hold", "Processing", "New"],
       default: "Not_Completed",
     },
     paymentMethod: {
@@ -537,7 +537,8 @@ taskSchema.post('save', async function (doc) {
       // Add task to jobsPending if not already in any of the job arrays
       if (!dailySheet.jobsDone.includes(doc._id) &&
         !dailySheet.jobsPending.includes(doc._id) &&
-        !dailySheet.jobsCancelled.includes(doc._id)) {
+        !dailySheet.jobsCancelled.includes(doc._id) &&
+        !dailySheet.jobsCancelledAttended.includes(doc._id)) {
         dailySheet.jobsPending.push(doc._id);
       }
     }
@@ -619,6 +620,7 @@ taskSchema.pre('save', async function (next) {
       dailySheet.jobsDone = dailySheet.jobsDone.filter(id => !id.equals(this._id));
       dailySheet.jobsPending = dailySheet.jobsPending.filter(id => !id.equals(this._id));
       dailySheet.jobsCancelled = dailySheet.jobsCancelled.filter(id => !id.equals(this._id));
+      dailySheet.jobsCancelledAttended = dailySheet.jobsCancelledAttended.filter(id => !id.equals(this._id));
 
       // Add task to appropriate array based on new status
       switch (this.taskStatus) {
@@ -630,6 +632,9 @@ taskSchema.pre('save', async function (next) {
           break;
         case 'Declined':
           dailySheet.jobsCancelled.push(this._id);
+          break;
+        case 'Cancelled_Attended':
+          dailySheet.jobsCancelledAttended.push(this._id);
           break;
       }
 

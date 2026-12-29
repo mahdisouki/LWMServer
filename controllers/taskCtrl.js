@@ -3456,7 +3456,7 @@ const taskCtrl = {
   //this is used by admin to update task status
   traiterTask: async (req, res) => {
     const { taskId } = req.params;
-    const { taskStatus } = req.body;
+    const { taskStatus, reasonForCancellation } = req.body;
 
     try {
       if (
@@ -3466,12 +3466,22 @@ const taskCtrl = {
           'New',
           'Completed',
           'Cancelled',
+          'Cancelled_Attended',
           'On_Hold',
           'Not_Completed',
           'Completed',
         ].includes(taskStatus)
       ) {
         return res.status(400).json({ message: 'Invalid task status' });
+      }
+
+      const updates = { taskStatus };
+      if (taskStatus === 'Cancelled_Attended') {
+        const reason = String(reasonForCancellation || '').trim();
+        if (!reason) {
+          return res.status(400).json({ message: 'reasonForCancellation is required when status is Cancelled_Attended' });
+        }
+        updates.reasonForCancellation = reason;
       }
 
       const oldTask = await Task.findById(taskId);
@@ -3481,10 +3491,19 @@ const taskCtrl = {
 
       const updatedTask = await Task.findByIdAndUpdate(
         taskId,
-        { $set: { taskStatus } },
+        { $set: updates },
         { new: true },
       );
       await syncCancelledVanAssignment(updatedTask);
+
+      // Move the job into or out of the daily sheet's cancelled / attended group
+      if (
+        updatedTask &&
+        updatedTask.taskStatus !== 'Completed' &&
+        [oldTask.taskStatus, updatedTask.taskStatus].includes('Cancelled_Attended')
+      ) {
+        await updateDailySheetForTask(updatedTask);
+      }
 
       // If the task status has just been switched to Completed, refresh daily sheets
       if (updatedTask && updatedTask.taskStatus === 'Completed') {
@@ -8161,14 +8180,15 @@ const taskCtrl = {
       }
 
       // Validate task status
-      const validStatuses = ['Not_Completed', 'Completed', 'Cancelled', 'On_Hold', 'Processing', 'New'];
+      const validStatuses = ['Not_Completed', 'Completed', 'Cancelled', 'Cancelled_Attended', 'On_Hold', 'Processing', 'New'];
       if (!validStatuses.includes(taskStatus)) {
         return res.status(400).json({ message: 'Invalid task status' });
       }
 
-      // If status is Cancelled, reasonForCancellation is required
-      if (taskStatus === 'Cancelled' && !reasonForCancellation) {
-        return res.status(400).json({ message: 'reasonForCancellation is required when status is Cancelled' });
+      // A cancelled job needs a reason, whether or not the crew attended
+      const isCancellation = ['Cancelled', 'Cancelled_Attended'].includes(taskStatus);
+      if (isCancellation && !String(reasonForCancellation || '').trim()) {
+        return res.status(400).json({ message: `reasonForCancellation is required when status is ${taskStatus}` });
       }
 
       // Validate all task IDs are valid MongoDB ObjectIds
@@ -8182,7 +8202,7 @@ const taskCtrl = {
 
       // Build update object
       const updateData = { taskStatus };
-      if (taskStatus === 'Cancelled' && reasonForCancellation) {
+      if (isCancellation) {
         updateData.reasonForCancellation = reasonForCancellation;
       }
 

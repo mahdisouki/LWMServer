@@ -11,6 +11,7 @@ const dailySheetSchema = new Schema({
   jobsDone: [{ type: Schema.Types.ObjectId, ref: 'Task' }],      // List of completed jobs
   jobsPending: [{ type: Schema.Types.ObjectId, ref: 'Task' }],   // List of pending jobs
   jobsCancelled: [{ type: Schema.Types.ObjectId, ref: 'Task' }], // List of cancelled jobs
+  jobsCancelledAttended: [{ type: Schema.Types.ObjectId, ref: 'Task' }], // Cancelled once the crew was at the address
 
   // Tipping requests for the day
   tippingRequests: [{ type: Schema.Types.ObjectId, ref: 'TippingRequest' }],
@@ -31,7 +32,8 @@ dailySheetSchema.pre('save', async function (next) {
     const allJobIds = [
       ...(this.jobsDone || []),
       ...(this.jobsPending || []),
-      ...(this.jobsCancelled || [])
+      ...(this.jobsCancelled || []),
+      ...(this.jobsCancelledAttended || [])
     ];
 
     // Only calculate if we have any jobs

@@ -111,6 +111,11 @@ const dailySheetController = {
             taskStatus: { $in: ['Declined', 'Cancelled'] },
           });
 
+          const jobsCancelledAttended = await Task.find({
+            _id: { $in: allTaskIdsForDate },
+            taskStatus: 'Cancelled_Attended',
+          });
+
           // Fetch tipping requests from the truck's tasks Map (not by userId)
           const tippingRequests = allTippingRequestIdsForDate.length > 0
             ? await TippingRequest.find({
@@ -137,7 +142,7 @@ const dailySheetController = {
           const totalIncome = totalCashIncome + totalTippingIncome;
 
           // totalCash = sum of cashReceived from all jobs paid by cash (schema field used for payroll/sheets)
-          const allJobsForTotalCash = [...jobsDone, ...jobsPending, ...jobsCancelled];
+          const allJobsForTotalCash = [...jobsDone, ...jobsPending, ...jobsCancelled, ...jobsCancelledAttended];
           const totalCash = allJobsForTotalCash
             .filter((t) => (t.paymentMethod || '').toLowerCase() === 'cash')
             .reduce((sum, t) => sum + (t.cashReceived || 0), 0);
@@ -161,6 +166,7 @@ const dailySheetController = {
               jobsDone: jobsDone.map(job => job._id),
               jobsPending: jobsPending.map(job => job._id),
               jobsCancelled: jobsCancelled.map(job => job._id),
+              jobsCancelledAttended: jobsCancelledAttended.map(job => job._id),
               tippingRequests: tippingRequests.map(tip => tip._id),
               totalCash,
               income: {
@@ -211,6 +217,7 @@ const dailySheetController = {
         { path: 'jobsDone' },
         { path: 'jobsPending' },
         { path: 'jobsCancelled' },
+        { path: 'jobsCancelledAttended' },
         {
           path: 'tippingRequests',
           populate: {
@@ -270,7 +277,7 @@ const dailySheetController = {
         { driverId, date, ...(req.body.truckId && { truckId: req.body.truckId }) },
         updates,
         { new: true },
-      ).populate('driverId truckId vanId jobsDone jobsPending jobsCancelled tippingRequests')
+      ).populate('driverId truckId vanId jobsDone jobsPending jobsCancelled jobsCancelledAttended tippingRequests')
         .populate(populateHelperId());
 
       if (!dailySheet) {
@@ -299,7 +306,7 @@ const dailySheetController = {
         date: { $gte: startDate, $lte: endDate },
         ...(req.query.truckId && { truckId: req.query.truckId }),
       }      ).populate(
-        'driverId truckId vanId helperId jobsDone jobsPending jobsCancelled tippingRequests fuelLogs expenses',
+        'driverId truckId vanId helperId jobsDone jobsPending jobsCancelled jobsCancelledAttended tippingRequests fuelLogs expenses',
       ).populate({
         path: 'tippingRequests',
         populate: {
@@ -877,6 +884,7 @@ const dailySheetController = {
           { jobsDone: id },
           { jobsPending: id },
           { jobsCancelled: id },
+          { jobsCancelledAttended: id },
         ],
       });
       if (sheets.length === 0) {
@@ -888,6 +896,7 @@ const dailySheetController = {
           ...(sheet.jobsDone || []),
           ...(sheet.jobsPending || []),
           ...(sheet.jobsCancelled || []),
+          ...(sheet.jobsCancelledAttended || []),
         ];
         const tasks =
           allJobIds.length > 0
@@ -974,6 +983,7 @@ const dailySheetController = {
           const jobsDone = await Task.find({ _id: { $in: allTaskIdsForDate }, taskStatus: 'Completed' });
           const jobsPending = await Task.find({ _id: { $in: allTaskIdsForDate }, taskStatus: { $in: ['Processing', 'New'] } });
           const jobsCancelled = await Task.find({ _id: { $in: allTaskIdsForDate }, taskStatus: { $in: ['Declined', 'Cancelled'] } });
+          const jobsCancelledAttended = await Task.find({ _id: { $in: allTaskIdsForDate }, taskStatus: 'Cancelled_Attended' });
           const tippingRequests = allTippingRequestIdsForDate.length > 0
             ? await TippingRequest.find({ _id: { $in: allTippingRequestIdsForDate } })
             : [];
@@ -983,7 +993,7 @@ const dailySheetController = {
           const totalIncome = totalCashIncome + totalTippingIncome;
 
           // totalCash = sum of cashReceived from all jobs (done/pending/cancelled) paid by cash
-          const allJobs = [...jobsDone, ...jobsPending, ...jobsCancelled];
+          const allJobs = [...jobsDone, ...jobsPending, ...jobsCancelled, ...jobsCancelledAttended];
           const totalCash = allJobs
             .filter((t) => (t.paymentMethod || '').toLowerCase() === 'cash')
             .reduce((sum, t) => sum + (t.cashReceived || 0), 0);
@@ -998,6 +1008,7 @@ const dailySheetController = {
               jobsDone: jobsDone.map(job => job._id),
               jobsPending: jobsPending.map(job => job._id),
               jobsCancelled: jobsCancelled.map(job => job._id),
+              jobsCancelledAttended: jobsCancelledAttended.map(job => job._id),
               tippingRequests: tippingRequests.map(tip => tip._id),
               totalCash,
               income: { cash: totalCashIncome, tipping: totalTippingIncome, total: totalIncome },

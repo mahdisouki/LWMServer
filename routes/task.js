@@ -164,12 +164,12 @@
  *                 example: ["605c5fc2f7a84e3e9c43c6b2", "605c5fc2f7a84e3e9c43c6b3"]
  *               taskStatus:
  *                 type: string
- *                 enum: [Not_Completed, Completed, Cancelled, On_Hold, Processing, New]
+ *                 enum: [Not_Completed, Completed, Cancelled, Cancelled_Attended, On_Hold, Processing, New]
  *                 description: The new status for the tasks
  *                 example: "Cancelled"
  *               reasonForCancellation:
  *                 type: string
- *                 description: Required when taskStatus is Cancelled
+ *                 description: Required when taskStatus is Cancelled or Cancelled_Attended
  *                 example: "Customer requested cancellation"
  *     responses:
  *       200:

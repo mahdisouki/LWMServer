@@ -25,7 +25,7 @@ const calculateIncomeForDate = async (startDate, endDate, extraMatch = {}) => {
         $match: {
           date: { $gte: new Date(startDate), $lt: new Date(endDate) },
           paymentStatus: { $ne: 'Failed' },  // Exclude 'Failed' status
-          $nor: [{ taskStatus: 'Cancelled', paymentStatus: 'Unpaid' }], // Exclude 'Cancelled' and 'Unpaid' status
+          $nor: [{ taskStatus: { $in: ['Cancelled', 'Cancelled_Attended'] }, paymentStatus: 'Unpaid' }], // Exclude cancelled and 'Unpaid' status
           ...extraMatch,
         }
       },
