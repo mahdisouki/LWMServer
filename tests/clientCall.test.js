@@ -139,7 +139,7 @@ test('gives the app a short login of the drivers’ own extension', async () => 
     username: 'driver@example.com',
     secret: 'one-time',
     host: 'pbx.invalid',
-    port: 443,
+    port: 8111,
     number: '00442079460000',
   });
   assert.equal(signed.length, 1);

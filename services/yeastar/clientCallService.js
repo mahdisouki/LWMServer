@@ -6,6 +6,9 @@ const yeastar = require('./yeastarService');
 /** Long enough to sign in; an established call does not need the login any more. */
 const SESSION_SECONDS = 5 * 60;
 
+/** The port of Yeastar's phone apps. Its website uses another one. */
+const LINKUS_PORT = 8111;
+
 const REPEAT_MS = 15 * 1000;
 
 /** When each user last asked for a call, so that a second tap does not start another one. */
@@ -84,7 +87,7 @@ async function createCallSession({ user, taskId }) {
       extension: username,
       expireTime: Math.floor(Date.now() / 1000) + SESSION_SECONDS,
     });
-    return { username, secret, host: new URL(config.baseUrl).hostname, port: 443, number };
+    return { username, secret, host: new URL(config.baseUrl).hostname, port: LINKUS_PORT, number };
   } catch (err) {
     console.error('[Yeastar] driver login failed:', err.message);
     throw yeastar.apiError('The office phone line did not answer.', 502);
