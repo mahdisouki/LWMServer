@@ -1,5 +1,12 @@
 const mongoose = require('mongoose');
 
+// Drivers and helpers only. Everyone is LWM staff until the office changes it.
+const STAFF_TYPES = {
+  LWM_STAFF: 'lwm_staff',
+  SUBCONTRACTOR_OWNER: 'subcontractor_owner',
+  SUBCONTRACTOR_STAFF: 'subcontractor_staff',
+};
+
 // Break schema to store individual break entries
 const breakSchema = new mongoose.Schema({
   startTime: { type: Date, required: true },
@@ -105,6 +112,23 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  staffType: {
+    type: String,
+    enum: Object.values(STAFF_TYPES),
+    default: STAFF_TYPES.LWM_STAFF
+  },
+  // Subcontractor owners only: their van, share of the route value, and company details.
+  subcontractorVan: { type: mongoose.Schema.Types.ObjectId, ref: 'Van' },
+  routePercentage: { type: Number, min: 0, max: 100 },
+  routeValueIncludesVat: { type: Boolean },
+  company: {
+    name: { type: String },
+    number: { type: String },
+    vatRegistered: { type: Boolean },
+    vatNumber: { type: String },
+    address: { type: String },
+    postcode: { type: String }
+  },
   truckId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Truck',
@@ -122,4 +146,4 @@ userSchema.index({ _id: 1, 'devices.deviceId': 1 }, { unique: true });
 
 const User = mongoose.model('User', userSchema);
 
-module.exports = { User };
+module.exports = { User, STAFF_TYPES };

@@ -13,6 +13,12 @@ const dailySheetController = require('./dailySheetController');
 const { logUnitAssignment } = require('../services/unitAssignmentLogService');
 const UnitAssignmentLogRange = require('../models/UnitAssignmentLogRange');
 const { sanitizePermissions } = require('../config/permissionModules');
+const {
+  STAFF_TYPE_INPUTS,
+  readStaffType,
+  linkVan,
+  getVanRegistration,
+} = require('../services/staffTypeService');
 
 const SUPER_ADMIN_PERMISSION_MESSAGE = 'Only a super admin can manage permissions';
 const SUPER_ADMIN_SELF_EDIT_MESSAGE = 'A super admin account can only be edited by that account';
@@ -107,6 +113,8 @@ const staffManagement = {
         return;
       }
 
+      const staffType = await readStaffType(req.body, role);
+
       const hashedPassword = await bcrypt.hash(password, 10);
       let newUser;
 
@@ -122,6 +130,7 @@ const staffManagement = {
           AccountName,
           AccountNumber,
           SortNumber,
+          ...staffType.fields,
           username,
           csvPermission,
           isSuperAdmin,
@@ -218,6 +227,7 @@ const staffManagement = {
       }
       console.log(newUser)
       await newUser.save();
+      await linkVan(newUser._id, staffType);
 
       // Create a log of the staff creation
       await loggingService.createLog({
@@ -235,6 +245,7 @@ const staffManagement = {
 
       res.status(201).json({ message: `${role} created successfully`, user: newUser });
     } catch (error) {
+      if (error.status === 400) return res.status(400).json({ message: error.message });
       console.error('Error in addStaff:', error);
       res.status(500).json({
         message: `Failed to create staff member`,
@@ -338,7 +349,8 @@ const staffManagement = {
       if (isSuperAdminUser(user) && !isSameUser(req, user._id)) {
         return res.status(403).json({ message: SUPER_ADMIN_VISIBILITY_MESSAGE });
       }
-      res.status(200).json({ message: 'Staff retrieved successfully', user });
+      const vanRegistration = await getVanRegistration(user);
+      res.status(200).json({ message: 'Staff retrieved successfully', user, vanRegistration });
     } catch (error) {
       res
         .status(500)
@@ -434,6 +446,15 @@ const staffManagement = {
         updateData.isStillWorking = updateData.isStillWorking === 'true';
       }
 
+      // Replace the raw staff type inputs with the checked ones
+      const staffType = await readStaffType(
+        updateData,
+        updateData.role?.[0] || oldUser.role?.[0],
+        oldUser,
+      );
+      STAFF_TYPE_INPUTS.forEach((field) => delete updateData[field]);
+      Object.assign(updateData, staffType.fields);
+
       // Handle empty phone number
       if (updateData.phoneNumber === '') {
         updateData.phoneNumber = null;
@@ -492,6 +513,7 @@ const staffManagement = {
         { $set: updateData },
         { new: true, runValidators: true },
       );
+      await linkVan(id, staffType);
 
       // Create a log of the changes
       await loggingService.createLog({
@@ -510,6 +532,7 @@ const staffManagement = {
 
       res.status(200).json({ message: 'Staff updated successfully', user });
     } catch (error) {
+      if (error.status === 400) return res.status(400).json({ message: error.message });
       console.error('Error updating staff:', error);
       res.status(500).json({
         message: 'Failed to update staff',

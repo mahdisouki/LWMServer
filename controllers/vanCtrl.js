@@ -29,7 +29,7 @@ function parseCurrentCapacity(value) {
 const vanCtrl = {
   createVan: async (req, res) => {
     try {
-      const {matricule, fuelNumber, fuelLevel, loadCapacity, vanHire, insurance } = req.body;
+      const {matricule, fuelNumber, fuelLevel, loadCapacity, vanHire, insurance, isSubcontractor } = req.body;
       const newVan = new Van({
         matricule,
         fuelNumber,
@@ -37,6 +37,7 @@ const vanCtrl = {
         loadCapacity,
         vanHire: vanHire ?? 0,
         insurance: insurance ?? 0,
+        isSubcontractor: isSubcontractor ?? false,
       });
       await newVan.save();
 
@@ -194,7 +195,7 @@ const vanCtrl = {
   updateVan: async (req, res) => {
     try {
       const { id } = req.params;
-      const { matricule, fuelNumber, fuelLevel, loadCapacity, vanHire, insurance } = req.body;
+      const { matricule, fuelNumber, fuelLevel, loadCapacity, vanHire, insurance, isSubcontractor } = req.body;
 
       const oldVan = await Van.findById(id);
       if (!oldVan) {
@@ -211,6 +212,7 @@ const vanCtrl = {
           ...(loadCapacity !== undefined && { loadCapacity }),
           ...(vanHire !== undefined && { vanHire }),
           ...(insurance !== undefined && { insurance }),
+          ...(isSubcontractor !== undefined && { isSubcontractor }),
         },
         { new: true }
       );

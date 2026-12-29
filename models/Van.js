@@ -3,7 +3,9 @@ const { Schema } = mongoose;
 const vanSchema = new Schema({
   name: { type: String }, // optional display / lookup (e.g. legacy truck name)
   matricule: { type: String, required: true },
-  fuelNumber: { type: String, required: true,  },
+  // A subcontractor's van. It may have no fuel number.
+  isSubcontractor: { type: Boolean, default: false },
+  fuelNumber: { type: String, required: function () { return !this.isSubcontractor; } },
   fuelLevel: { type: Number, default: null },           // e.g. percentage or litres; null = unknown
   loadCapacity: { type: Number },
   vanHire: { type: Number, default: 0 },
