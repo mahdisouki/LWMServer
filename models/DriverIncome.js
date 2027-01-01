@@ -12,6 +12,8 @@ const driverIncomeSchema = new Schema(
     ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     /** Null for the costs of an owner who was on no unit. */
     truckId: { type: Schema.Types.ObjectId, ref: 'Truck', default: null },
+    /** The van on the unit. With `payable`, it tells who owned this van on this day. */
+    vanId: { type: Schema.Types.ObjectId, ref: 'Van', default: null },
     dateKey: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
 
     // As they were when the record was made. Later changes to the profile do not change them.
@@ -19,6 +21,8 @@ const driverIncomeSchema = new Schema(
     percentage: { type: Number, required: true, min: 0, max: 100 },
     includesVat: { type: Boolean, required: true },
 
+    /** Everybody who had a shift on the unit, to compare the income with their salaries. */
+    crewIds: [{ type: Schema.Types.ObjectId, ref: 'User' }],
     jobs: [
       {
         _id: false,
@@ -37,6 +41,8 @@ const driverIncomeSchema = new Schema(
         kind: { type: String, enum: COST_KINDS },
         /** The expense, fuel log, tipping request or fine; for cash, the job. */
         refId: { type: Schema.Types.ObjectId },
+        /** Who it is from. */
+        userId: { type: Schema.Types.ObjectId, ref: 'User' },
         amount: { type: Number },
       },
     ],

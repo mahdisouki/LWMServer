@@ -7,6 +7,7 @@ const UnitAssignmentLogRange = require('../models/UnitAssignmentLogRange');
 const payrollCtrl = require('../controllers/payrollCtrl');
 const { getAssignedForDayFromRanges } = require('../services/unitAssignmentLogService');
 const { getMapboxRouteWithTraffic } = require('../services/routeOptimizerService');
+const { refreshDriverIncomes } = require('../services/driverIncomeService');
 
 /**
  * Return date key in local timezone (YYYY-MM-DD).
@@ -63,9 +64,8 @@ async function resolveTruckIdForDay(payroll, startOfDay, endOfDay) {
 
 async function autoEndShifts() {
   try {
-    const now = new Date();
-    const targetDay = new Date(now);
-    targetDay.setDate(targetDay.getDate() - 1);
+    // Ending a shift reads the jobs, cash and expenses of today, so this must run on the same day.
+    const targetDay = new Date();
 
     const startOfDay = new Date(targetDay);
     startOfDay.setHours(0, 0, 0, 0);
@@ -158,6 +158,9 @@ async function autoEndShifts() {
         );
       }
     }
+    // Also the vans whose shift could not be ended, and the costs added since a shift ended
+    await refreshDriverIncomes(targetDay);
+
     console.log(
       `[Auto End Shifts] Completed for ${dateKey}: ended=${payrollsEnded}, skipped=${skipped}, total=${activePayrolls.length}`
     );
@@ -166,13 +169,12 @@ async function autoEndShifts() {
   }
 }
 
-// 00:15, after the midnight notification delete. Each open shift calls Mapbox.
+// 23:00 London time, on the day of the shifts. Each open shift calls Mapbox.
 // Cron format: minute hour day month dayOfWeek
-// '15 0 * * *' means: at minute 15 of hour 0 every day.
-cron.schedule('15 0 * * *', autoEndShifts);
+cron.schedule('0 23 * * *', autoEndShifts, { timezone: 'Europe/London' });
 
 console.log(
-  '[Auto End Shifts] Scheduler running - will auto-end shifts at 00:15 daily'
+  '[Auto End Shifts] Scheduler running - will auto-end shifts at 23:00 London time daily'
 );
 
 module.exports = { autoEndShifts };

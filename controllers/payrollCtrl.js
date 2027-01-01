@@ -14,6 +14,7 @@ const {
   getLastCompletedFinishDateForTruckDay,
   getDayBoundsFromDateKey,
 } = require('../services/payrollEndTimeService');
+const { refreshDriverIncomes } = require('../services/driverIncomeService');
 const EndShiftRequest = require('../models/EndShiftRequest');
 const { emitNotificationToUser } = require('../socket');
 const {
@@ -100,6 +101,9 @@ async function finalizePayrollEndOfShift(payroll, userId, end, dayBounds) {
   await payroll.save();
   await user.save();
   await payroll.populate('pcnDamages');
+
+  // Separate from the salary. Not awaited: the shift has ended, whatever happens to the income.
+  refreshDriverIncomes(payroll.startTime);
 
   return { ok: true, payroll, user };
 }

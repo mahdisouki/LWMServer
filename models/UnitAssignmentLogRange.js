@@ -26,5 +26,12 @@ unitAssignmentLogRangeSchema.index({ truckId: 1, startAt: 1 });
 unitAssignmentLogRangeSchema.index({ truckId: 1, endAt: 1 });
 unitAssignmentLogRangeSchema.index({ type: 1, refId: 1, startAt: -1 });
 
+// A change updates the driver income of that day
+require('../services/incomeChanges').trackIncome(unitAssignmentLogRangeSchema, {
+  fields: ['truckId', 'type', 'refId', 'startAt', 'endAt'],
+  dayFields: ['startAt', 'endAt'],
+  daysOf: ({ startAt, endAt }) => (endAt ? [startAt, endAt] : [startAt]),
+});
+
 const UnitAssignmentLogRange = mongoose.model('UnitAssignmentLogRange', unitAssignmentLogRangeSchema);
 module.exports = UnitAssignmentLogRange;

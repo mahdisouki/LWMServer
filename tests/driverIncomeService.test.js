@@ -15,6 +15,7 @@ const PcnDamage = require('../models/PcnDamage');
 const Payroll = require('../models/Payroll');
 const { User } = require('../models/User');
 const DriverIncome = require('../models/DriverIncome');
+const DriverIncomeDay = require('../models/DriverIncomeDay');
 const { saveDriverIncomes } = require('../services/driverIncomeService');
 
 const DAY = '2027-01-04';
@@ -60,6 +61,7 @@ function collection(Model, rows) {
 }
 
 let incomes;
+let dayNotes;
 function given(data) {
   collection(Task, data.tasks || []);
   collection(Range, data.ranges || []);
@@ -71,6 +73,8 @@ function given(data) {
   collection(Payroll, data.shifts || []);
   collection(User, data.users || [owner(ALI, VAN)]);
   incomes = data.incomes || [];
+  dayNotes = [];
+  DriverIncomeDay.updateOne = async (filter, { $set }) => { dayNotes.push({ ...filter, ...$set }); };
   collection(DriverIncome, incomes);
   DriverIncome.findOneAndUpdate = async (filter, { $set, $setOnInsert }, options) => {
     assert.deepEqual(options, { upsert: true, runValidators: true });
@@ -253,4 +257,66 @@ test('costs of somebody who was never on a van are reported', async () => {
   const result = await saveDriverIncomes(DAY);
   assert.equal(result.unassigned.costs.length, 1);
   assert.deepEqual(incomes, []);
+});
+
+test('an old day keeps its owner when the van belongs to somebody else later', async () => {
+  const users = [owner(ALI, VAN)];
+  const expenses = [{ _id: id('e1'), driverId: BOB, amount: 10, date: at('11:00') }];
+  given({ users, expenses, tasks: [job('a')], ranges: [range('van', VAN), range('driver', BOB)] });
+  await saveDriverIncomes(DAY);
+  assert.equal(by(ALI).income, 490);
+  users[0].staffType = 'lwm_staff';
+  users.push(owner(SAM, VAN));
+  expenses[0].amount = 30;
+  await saveDriverIncomes(DAY);
+  assert.equal(incomes.length, 1);
+  assert.equal(by(ALI).income, 470);
+});
+
+test('a van that gets an owner later does not change the days before', async () => {
+  const users = [];
+  given({ users, tasks: [job('a')], ranges: [range('van', VAN), range('driver', BOB)] });
+  await saveDriverIncomes(DAY);
+  users.push(owner(ALI, VAN));
+  await saveDriverIncomes(DAY);
+  assert.equal(incomes.length, 1);
+  assert.equal(by(BOB).income, 500);
+});
+
+test('the cost of an extra driver stays with the van after they were taken off', async () => {
+  const trucks = [{ _id: UNIT, extraDrivers: [{ driverId: BOB }], extraHelpers: [] }];
+  given({ ranges: aliVan, trucks, expenses: [{ _id: id('e'), driverId: BOB, amount: 10, date: at('11:00') }] });
+  await saveDriverIncomes(DAY);
+  trucks[0].extraDrivers = [];
+  const result = await saveDriverIncomes(DAY);
+  assert.equal(by(ALI).income, -10);
+  assert.deepEqual(result.unassigned.costs, []);
+});
+
+test('a change after the invoice is reported with both amounts', async () => {
+  const locked = { ownerId: ALI, truckId: UNIT, dateKey: DAY, status: 'invoiced', percentage: 50, includesVat: false, income: 490 };
+  given({ ranges: aliVan, tasks: [job('a')], incomes: [locked] });
+  const result = await saveDriverIncomes(DAY);
+  assert.equal(incomes[0].income, 490);
+  assert.deepEqual([result.locked[0].income, result.locked[0].newIncome], [490, 500]);
+  incomes[0].income = 500;
+  assert.equal((await saveDriverIncomes(DAY)).locked[0].newIncome, undefined);
+});
+
+test('everybody who worked on the van that day is kept, for the comparison with the salaries', async () => {
+  const shift = (name, userId) => ({ _id: id(name), userId, startTime: at('07:00') });
+  given({ ranges: aliVan, tasks: [job('a')], shifts: [shift('s1', ALI), shift('s2', SAM)] });
+  await saveDriverIncomes(DAY);
+  assert.deepEqual(by(ALI).crewIds, [ALI, SAM]);
+});
+
+test('what needs attention is saved for the office, and cleared when it is solved', async () => {
+  const tasks = [job('a', { totalPrice: undefined })];
+  given({ ranges: aliVan, tasks });
+  await saveDriverIncomes(DAY);
+  assert.equal(dayNotes[0].dateKey, DAY);
+  assert.equal(dayNotes[0].failed.length, 1);
+  tasks[0].totalPrice = 1200;
+  await saveDriverIncomes(DAY);
+  assert.deepEqual(dayNotes[1].failed, []);
 });

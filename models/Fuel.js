@@ -37,5 +37,12 @@ const fuelSchema = new Schema(
   { timestamps: true },
 );
 
+// A change updates the driver income of that day
+require('../services/incomeChanges').trackIncome(fuelSchema, {
+  fields: ['driverId', 'truckId', 'amount', 'date', 'time'],
+  dayFields: ['date'],
+  daysOf: ({ date }) => [date],
+});
+
 const Fuel = mongoose.model('Fuel', fuelSchema);
 module.exports = Fuel;

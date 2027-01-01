@@ -26,6 +26,13 @@ const pcnDamageSchema = new Schema({
     deductionNote: { type: String, default: '' }, // Human-readable deduction routing note
 }, { timestamps: true });
 
+// A change updates the driver income of that day
+require('../services/incomeChanges').trackIncome(pcnDamageSchema, {
+  fields: ['deductedFromUserId', 'amount'],
+  dayFields: ['createdAt'],
+  daysOf: ({ createdAt }) => [createdAt],
+});
+
 const PcnDamage = mongoose.model('PcnDamage', pcnDamageSchema);
 module.exports = PcnDamage;
 

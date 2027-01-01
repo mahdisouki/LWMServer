@@ -62,9 +62,13 @@ async function findVanOwners(vanIds) {
  * Who had which unit on a day, from the assignment history.
  *
  * @param {{ startOfDay: Date, endOfDay: Date }} day
- * @param {{ truckIds?: string[], userIds?: string[] }} about the units and people to look up
+ * @param {object} about
+ * @param {string[]} [about.truckIds] the units to look up
+ * @param {string[]} [about.userIds] the people to look up
+ * @param {Map<string, string|null>} [about.vanOwners] the owners of vans on that day, when they
+ *   are already known. The profiles only have the owner of today.
  */
-async function loadVanDay(day, { truckIds = [], userIds = [] }) {
+async function loadVanDay(day, { truckIds = [], userIds = [], vanOwners: knownOwners = [] }) {
   const startAt = { $lte: day.endOfDay };
   const [own, trucks] = userIds.length
     ? await Promise.all([
@@ -94,9 +98,10 @@ async function loadVanDay(day, { truckIds = [], userIds = [] }) {
       .sort({ startAt: 1 })
       .lean(),
   );
-  const vanOwners = await findVanOwners([
+  const currentOwners = await findVanOwners([
     ...new Set(ranges.filter(({ type }) => type === 'van').map(({ refId }) => refId)),
   ]);
+  const vanOwners = new Map([...currentOwners, ...knownOwners]);
 
   /**
    * The owner of the unit at that time. For a van that is not a company van, this is its main
@@ -107,7 +112,8 @@ async function loadVanDay(day, { truckIds = [], userIds = [] }) {
       rangeAt(ranges.filter((r) => r.truckId === truckId && r.type === type), time, day)?.refId ||
       null;
     const driverId = find('driver');
-    return { truckId, driverId, ownerId: vanOwners.get(find('van')) || driverId };
+    const vanId = find('van');
+    return { truckId, vanId, driverId, ownerId: vanOwners.get(vanId) || driverId };
   }
 
   function findExtraUnit(userId, time) {
@@ -144,7 +150,8 @@ async function loadVanDay(day, { truckIds = [], userIds = [] }) {
         .filter((r) => r.truckId === truckId && r.type === type && r.startAt <= time)
         .filter((r) => !r.endAt || r.endAt > time)
         .pop()?.refId;
-    return { truckId, ownerId: vanOwners.get(find('van')) || find('driver') || null };
+    const vanId = find('van') || null;
+    return { truckId, vanId, ownerId: vanOwners.get(vanId) || find('driver') || null };
   }
 
   return { ownerOfUnit, ownerOfPerson };

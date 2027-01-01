@@ -203,5 +203,12 @@ truckSchema.methods.updateTaskOrder = function(date, taskId, newOrder) {
   return false;
 };
 
+// A change updates the driver income of that day
+require('../services/incomeChanges').trackIncome(truckSchema, {
+  fields: ['extraDrivers', 'extraHelpers'],
+  dayFields: ['_id'],
+  daysOf: () => [new Date()],
+});
+
 const Truck = mongoose.model('Truck', truckSchema);
 module.exports = Truck;

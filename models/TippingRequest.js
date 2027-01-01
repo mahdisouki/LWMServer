@@ -58,6 +58,13 @@ const tippingRequestSchema = new Schema({
     }
 }, { timestamps: true });
 
+// A change updates the driver income of that day
+require('../services/incomeChanges').trackIncome(tippingRequestSchema, {
+  fields: ['status', 'price', 'tipdate', 'userId', 'truckId'],
+  dayFields: ['tipdate', 'createdAt'],
+  daysOf: ({ tipdate, createdAt }) => [tipdate || createdAt],
+});
+
 const TippingRequest = mongoose.model('TippingRequest', tippingRequestSchema);
 
 module.exports = TippingRequest;

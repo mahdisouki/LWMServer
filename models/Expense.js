@@ -26,6 +26,13 @@ const expenseSchema = new Schema({
     reimbursementNote: { type: String, default: '' },
 }, { timestamps: true });
 
+// A change updates the driver income of that day
+require('../services/incomeChanges').trackIncome(expenseSchema, {
+  fields: ['driverId', 'amount', 'date'],
+  dayFields: ['date'],
+  daysOf: ({ date }) => [date],
+});
+
 const Expense = mongoose.model('Expense', expenseSchema);
 module.exports = Expense;
 

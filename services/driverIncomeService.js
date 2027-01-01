@@ -5,6 +5,7 @@ const TippingRequest = require('../models/TippingRequest');
 const PcnDamage = require('../models/PcnDamage');
 const Payroll = require('../models/Payroll');
 const DriverIncome = require('../models/DriverIncome');
+const DriverIncomeDay = require('../models/DriverIncomeDay');
 const { User, STAFF_TYPES } = require('../models/User');
 const { getDayBounds } = require('./unitAssignmentLogService');
 const { getRouteValues } = require('./routeValueService');
@@ -78,9 +79,9 @@ async function findCosts(day) {
 }
 
 /** The jobs and costs of each owner and unit, including those who worked without either. */
-async function groupDay(day) {
+async function groupDay(day, { vanOwners, unitOf }) {
   const [{ routes, unassigned }, costs, shifts] = await Promise.all([
-    getRouteValues(day.startOfDay),
+    getRouteValues(day.startOfDay, { vanOwners }),
     findCosts(day),
     Payroll.find({ startTime: { $gte: day.startOfDay, $lte: day.endOfDay } })
       .select('userId startTime')
@@ -89,7 +90,7 @@ async function groupDay(day) {
   const people = [...costs, ...shifts].map(({ userId }) => idOf(userId)).filter(Boolean);
   const truckIds = [...new Set(costs.map(({ truckId }) => truckId).filter(Boolean))];
   const userIds = [...new Set(people)];
-  const vanDay = await loadVanDay(day, { truckIds, userIds });
+  const vanDay = await loadVanDay(day, { truckIds, userIds, vanOwners });
   const owners = new Set(
     (
       await User.find({ _id: { $in: userIds }, staffType: STAFF_TYPES.SUBCONTRACTOR_OWNER })
@@ -99,27 +100,53 @@ async function groupDay(day) {
   );
 
   const groups = new Map();
-  const groupOf = (ownerId, truckId) => {
+  const groupOf = (ownerId, truckId, vanId = null) => {
     const key = `${ownerId}:${truckId}`;
-    if (!groups.has(key)) groups.set(key, { ownerId, truckId, jobs: [], costs: [] });
-    return groups.get(key);
+    if (!groups.has(key)) {
+      groups.set(key, { ownerId, truckId, vanId, crew: new Set(), jobs: [], costs: [] });
+    }
+    const group = groups.get(key);
+    group.vanId = group.vanId || vanId;
+    return group;
   };
-  routes.forEach(({ ownerId, truckId, jobs }) => groupOf(ownerId, truckId).jobs.push(...jobs));
+  routes.forEach(({ ownerId, truckId, jobs }) =>
+    groupOf(ownerId, truckId, jobs[0].vanId).jobs.push(...jobs),
+  );
 
   for (const { userId, startTime } of shifts) {
     const van = vanDay.ownerOfPerson(idOf(userId), startTime);
-    if (van?.onDay && van.ownerId) groupOf(van.ownerId, van.truckId);
+    if (van?.onDay && van.ownerId) {
+      groupOf(van.ownerId, van.truckId, van.vanId).crew.add(idOf(userId));
+    }
   }
 
   const unassignedCosts = [];
   for (const { userId, truckId, time, ...cost } of costs) {
     const onUnit = truckId && vanDay.ownerOfUnit(truckId, time);
-    const van = onUnit?.ownerId ? onUnit : vanDay.ownerOfPerson(userId, time);
-    if (van?.ownerId) groupOf(van.ownerId, van.truckId).costs.push(cost);
-    else if (owners.has(userId)) groupOf(userId, null).costs.push(cost);
-    else unassignedCosts.push({ ...cost, userId });
+    let van = onUnit?.ownerId ? onUnit : vanDay.ownerOfPerson(userId, time);
+    // An extra driver who was taken off the unit later is no longer in the history
+    if (!onUnit?.ownerId && !van?.onDay) van = unitOf.get(userId) || van;
+
+    const item = { ...cost, userId };
+    if (van?.ownerId) groupOf(van.ownerId, van.truckId, van.vanId).costs.push(item);
+    else if (owners.has(userId)) groupOf(userId, null).costs.push(item);
+    else unassignedCosts.push(item);
   }
   return { groups, groupOf, unassigned: { jobs: unassigned, costs: unassignedCosts } };
+}
+
+/** What the saved records know about the day, and today's profiles and units may not. */
+function readHistory(records) {
+  const vanOwners = new Map();
+  const unitOf = new Map();
+  for (const { vanId, payable, ownerId, truckId, costs } of records) {
+    const van = { ownerId: idOf(ownerId), truckId: idOf(truckId), vanId: idOf(vanId) };
+    if (vanId && (payable || !vanOwners.has(van.vanId))) {
+      vanOwners.set(van.vanId, payable ? van.ownerId : null);
+    }
+    if (truckId) (costs || []).forEach(({ userId }) => unitOf.set(idOf(userId), van));
+  }
+  return { vanOwners, unitOf };
 }
 
 async function findProfiles(ownerIds) {
@@ -139,13 +166,13 @@ async function findProfiles(ownerIds) {
 }
 
 /** Returns false when the record is no longer open. */
-async function saveOpenRecord({ ownerId, truckId, dateKey }, terms, amounts, isRetry = false) {
-  const { jobs, routeValue, share, costs, costsTotal, income } = amounts;
+async function saveOpenRecord(van, terms, amounts, isRetry = false) {
+  const { crewIds, jobs, routeValue, share, costs, costsTotal, income } = amounts;
   try {
     await DriverIncome.findOneAndUpdate(
-      { ownerId, truckId, dateKey, status: 'open' },
+      { ...van, status: 'open' },
       {
-        $set: { jobs, routeValue, share, costs, costsTotal, income },
+        $set: { crewIds, jobs, routeValue, share, costs, costsTotal, income },
         $setOnInsert: terms,
       },
       { upsert: true, runValidators: true },
@@ -155,8 +182,27 @@ async function saveOpenRecord({ ownerId, truckId, dateKey }, terms, amounts, isR
     if (error.code !== 11000) throw error;
     // The record exists already. Either another run has just made it, and then it can be updated,
     // or it is no longer open.
-    return isRetry ? false : saveOpenRecord({ ownerId, truckId, dateKey }, terms, amounts, true);
+    return isRetry ? false : saveOpenRecord(van, terms, amounts, true);
   }
+}
+
+/** Keeps what the office must look at, so that it is shown beside the income. */
+async function saveAttention({ dateKey, locked, failed, unassigned }) {
+  const lists = {
+    failed,
+    unassignedJobs: unassigned.jobs,
+    unassignedCosts: unassigned.costs,
+    changedAfterInvoice: locked.filter(({ newIncome }) => newIncome !== undefined),
+  };
+  const needsAttention = Object.values(lists).some((list) => list.length > 0);
+  if (needsAttention) {
+    console.warn(`[Driver Income] ${dateKey} needs attention:`, JSON.stringify(lists));
+  }
+  await DriverIncomeDay.updateOne(
+    { dateKey },
+    { $set: { ...lists, needsAttention } },
+    { upsert: true },
+  );
 }
 
 /**
@@ -166,28 +212,26 @@ async function saveOpenRecord({ ownerId, truckId, dateKey }, terms, amounts, isR
  * @param {string|Date} date
  * @returns {Promise<object>} what was saved, and what needs attention: `locked` records that did
  *   not change, `failed` vans with a wrong amount, and `unassigned` jobs and costs without an
- *   owner. The last two must be shown to the office.
+ *   owner. The last two must be shown to the office. So must a locked record with a
+ *   `newIncome`: something changed after the invoice.
  */
 async function saveDriverIncomes(date) {
   const day = getDayBounds(date);
   const dateKey = day.startOfDay.toISOString().slice(0, 10);
+  const records = await DriverIncome.find({ dateKey }).lean();
+  const { groups, groupOf, unassigned } = await groupDay(day, readHistory(records));
   const existing = new Map();
-  const { groups, groupOf, unassigned } = await groupDay(day);
-  for (const record of await DriverIncome.find({ dateKey }).lean()) {
-    const group = groupOf(idOf(record.ownerId), idOf(record.truckId));
+  for (const record of records) {
+    const group = groupOf(idOf(record.ownerId), idOf(record.truckId), idOf(record.vanId));
     existing.set(group, record); // also clears a record whose jobs moved to another van
   }
   const profiles = await findProfiles([...groups.values()].map(({ ownerId }) => ownerId));
 
   const result = { dateKey, saved: [], locked: [], failed: [], unassigned };
   for (const group of groups.values()) {
-    const { ownerId, truckId, jobs, costs } = group;
+    const { ownerId, truckId, vanId, crew, jobs, costs } = group;
     const van = { ownerId, truckId, dateKey };
     const record = existing.get(group);
-    if (record && record.status !== 'open') {
-      result.locked.push(van);
-      continue;
-    }
     const { percentage, includesVat, payable } = record || profiles.get(ownerId) || {};
     let amounts;
     try {
@@ -197,7 +241,16 @@ async function saveDriverIncomes(date) {
       result.failed.push({ ...van, reason: error.message });
       continue;
     }
+    amounts.crewIds = [...crew];
+    amounts.costs.forEach((cost, index) => Object.assign(cost, { userId: costs[index].userId }));
+    if (record && record.status !== 'open') {
+      const { income } = record;
+      const isChanged = income !== amounts.income;
+      result.locked.push({ ...van, income, ...(isChanged && { newIncome: amounts.income }) });
+      continue;
+    }
     const terms = {
+      vanId,
       percentage: amounts.percentage,
       includesVat: amounts.includesVat,
       payable: payable === true,
@@ -206,7 +259,44 @@ async function saveDriverIncomes(date) {
     if (isSaved) result.saved.push({ ...van, income: amounts.income });
     else result.locked.push(van);
   }
+  await saveAttention(result);
   return result;
 }
 
-module.exports = { saveDriverIncomes };
+const waiting = new Map();
+let lastRun = Promise.resolve();
+
+/**
+ * Brings the income of a day up to date in the background. It never throws, so it can be called
+ * from anything that must not fail because of the income. Runs follow each other, so that an
+ * older one cannot overwrite a newer one. Calls share a run that has not started yet.
+ *
+ * @param {string|Date} date
+ * @returns {Promise<object|null>} see saveDriverIncomes, or null when it failed
+ */
+function refreshDriverIncomes(date) {
+  const day = getDayBounds(date).startOfDay;
+  const key = day.getTime();
+  if (waiting.has(key)) return waiting.get(key);
+
+  const run = lastRun.then(async () => {
+    waiting.delete(key);
+    try {
+      const result = await saveDriverIncomes(day);
+      const { dateKey, saved, locked } = result;
+      console.log(`[Driver Income] ${dateKey}: saved=${saved.length}, locked=${locked.length}`);
+      return result;
+    } catch (error) {
+      console.error(
+        `[Driver Income] Failed for ${day.toJSON()?.slice(0, 10)}: ${error.message}`,
+        error,
+      );
+      return null;
+    }
+  });
+  waiting.set(key, run);
+  lastRun = run;
+  return run;
+}
+
+module.exports = { saveDriverIncomes, refreshDriverIncomes };

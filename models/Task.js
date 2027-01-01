@@ -713,5 +713,26 @@ taskSchema.index({ createdBy: 1 });
 // Email lookups (payment-link retries, business thank-you claim).
 taskSchema.index({ email: 1, createdAt: -1 });
 
+// A change updates the driver income of that day
+require('../services/incomeChanges').trackIncome(taskSchema, {
+  fields: [
+    'taskStatus',
+    'totalPrice',
+    'cancellationFee',
+    'cancelledAt',
+    'cancelledFromTruckId',
+    'truckId',
+    'date',
+    'startDate',
+    'finishDate',
+    'cashReceived',
+    'cashReceivedBy',
+    'createdByType',
+    'brokerId',
+  ],
+  dayFields: ['date'],
+  daysOf: ({ date }) => [date],
+});
+
 const Task = mongoose.model("Task", taskSchema);
 module.exports = Task;

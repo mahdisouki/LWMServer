@@ -39,11 +39,13 @@ function jobTime(task, day) {
  * calculateDriverIncome, which applies the driver's VAT choice and percentage.
  *
  * @param {string|Date} date the collection day
- * @param {{ truckId?: string }} [options] only this unit
+ * @param {object} [options]
+ * @param {string} [options.truckId] only this unit
+ * @param {Map<string, string|null>} [options.vanOwners] see loadVanDay
  * @returns {Promise<{ routes: object[], unassigned: object[] }>} `unassigned` holds the jobs
  *   whose driver could not be found. They must be shown, not ignored.
  */
-async function getRouteValues(date, { truckId } = {}) {
+async function getRouteValues(date, { truckId, vanOwners } = {}) {
   const day = getDayBounds(date);
   const jobs = (await findJobs(day))
     .map((task) => {
@@ -63,13 +65,14 @@ async function getRouteValues(date, { truckId } = {}) {
     .filter((job) => !truckId || job.truckId === idOf(truckId));
 
   const truckIds = [...new Set(jobs.map((job) => job.truckId).filter(Boolean))];
-  const vanDay = await loadVanDay(day, { truckIds });
+  const vanDay = await loadVanDay(day, { truckIds, vanOwners });
 
   const routes = new Map();
   const unassigned = [];
   for (const { truckId: unitId, time, ...job } of jobs) {
-    const { ownerId, driverId } = vanDay.ownerOfUnit(unitId, time);
+    const { ownerId, driverId, vanId } = vanDay.ownerOfUnit(unitId, time);
     job.driverId = driverId;
+    job.vanId = vanId;
     if (!ownerId) {
       unassigned.push({ ...job, truckId: unitId });
       continue;
