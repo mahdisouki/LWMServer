@@ -52,6 +52,12 @@ const driverIncomeSchema = new Schema(
 
     /** Only an open record can change. */
     status: { type: String, enum: ['open', 'invoiced', 'paid', 'debt'], default: 'open' },
+    /** The invoice or debt this day is on. */
+    invoiceId: { type: Schema.Types.ObjectId, ref: 'DriverInvoice' },
+    /** What changed after that and is on no invoice yet. Once paid, it goes on the next one. */
+    correction: { type: Number, default: 0 },
+    /** What later invoices already added or took off. */
+    corrected: { type: Number, default: 0 },
   },
   { timestamps: true },
 );

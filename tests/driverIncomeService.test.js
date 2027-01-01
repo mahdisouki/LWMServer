@@ -19,6 +19,7 @@ const DriverIncomeDay = require('../models/DriverIncomeDay');
 const { saveDriverIncomes } = require('../services/driverIncomeService');
 
 const DAY = '2027-01-04';
+DriverIncome.updateOne = async () => {}; // the difference kept for the next invoice
 const at = (time, day = DAY) => new Date(`${day}T${time}:00.000Z`);
 const before = at('08:00', '2026-12-01');
 // Readable names for ids: id('ali') is always the same 24 characters
@@ -296,10 +297,12 @@ test('the cost of an extra driver stays with the van after they were taken off',
 test('a change after the invoice is reported with both amounts', async () => {
   const locked = { ownerId: ALI, truckId: UNIT, dateKey: DAY, status: 'invoiced', percentage: 50, includesVat: false, income: 490 };
   given({ ranges: aliVan, tasks: [job('a')], incomes: [locked] });
+  let corrections = 0;
+  DriverIncome.updateOne = async () => { corrections += 1; };
   const result = await saveDriverIncomes(DAY);
   assert.equal(incomes[0].income, 490);
-  assert.deepEqual([result.locked[0].income, result.locked[0].newIncome], [490, 500]);
-  incomes[0].income = 500;
+  assert.deepEqual([result.locked[0].income, result.locked[0].newIncome, corrections], [490, 500, 1]);
+  incomes[0].corrected = 10; // a later invoice has added it
   assert.equal((await saveDriverIncomes(DAY)).locked[0].newIncome, undefined);
 });
 

@@ -12,6 +12,9 @@ const { getRouteValues } = require('./routeValueService');
 const { calculateDriverIncome, DEFAULT_PERCENTAGE } = require('./driverIncomeCalc');
 const { idOf, timeOnDay, loadVanDay } = require('./vanDayService');
 
+/** Exact to the penny. */
+const addUp = (values) => values.reduce((sum, value) => sum + Math.round(value * 100), 0) / 100;
+
 /**
  * Everything that is taken off the income of a day: what LWM paid for the van, fines, and the
  * customer cash that somebody in the van kept. Fines count on the day they were entered, like in
@@ -186,6 +189,14 @@ async function saveOpenRecord(van, terms, amounts, isRetry = false) {
   }
 }
 
+/** Keeps the difference for the next invoice. Counted by the database, from what it has now. */
+async function saveCorrection(record, newIncome) {
+  const settled = { $add: ['$income', { $ifNull: ['$corrected', 0] }] };
+  await DriverIncome.updateOne({ _id: record._id, status: { $ne: 'open' } }, [
+    { $set: { correction: { $round: [{ $subtract: [newIncome, settled] }, 2] } } },
+  ]);
+}
+
 /** Keeps what the office must look at, so that it is shown beside the income. */
 async function saveAttention({ dateKey, locked, failed, unassigned }) {
   const lists = {
@@ -244,9 +255,10 @@ async function saveDriverIncomes(date) {
     amounts.crewIds = [...crew];
     amounts.costs.forEach((cost, index) => Object.assign(cost, { userId: costs[index].userId }));
     if (record && record.status !== 'open') {
-      const { income } = record;
-      const isChanged = income !== amounts.income;
-      result.locked.push({ ...van, income, ...(isChanged && { newIncome: amounts.income }) });
+      const income = addUp([record.income, record.corrected || 0]);
+      const correction = addUp([amounts.income, -income]);
+      if (correction !== (record.correction || 0)) await saveCorrection(record, amounts.income);
+      result.locked.push({ ...van, income, ...(correction && { newIncome: amounts.income }) });
       continue;
     }
     const terms = {
