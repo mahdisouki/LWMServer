@@ -2,6 +2,11 @@ const express = require("express");
 const router = express.Router();
 const expenseController = require("../controllers/expenseController");
 const parser = require('../middlewares/multer');
+const { isAuth } = require('../middlewares/auth');
+const { checkRole } = require('../middlewares/role');
+
+// Only the office. Expenses change the salary and the driver income.
+router.use(isAuth, checkRole('Admin'));
 
 // Get all expenses (with optional filters: driverId, from, to, addedBy)
 router.get('/', expenseController.getAllExpenses);

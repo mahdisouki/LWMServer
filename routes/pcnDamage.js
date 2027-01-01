@@ -2,6 +2,11 @@ const express = require("express");
 const router = express.Router();
 const pcnDamageController = require("../controllers/pcnDamageController");
 const parser = require('../middlewares/multer');
+const { isAuth } = require('../middlewares/auth');
+const { checkRole } = require('../middlewares/role');
+
+// Only the office. Fines change the salary and the driver income.
+router.use(isAuth, checkRole('Admin'));
 
 // Get all PCN/Damages (across all daily sheets)
 router.get('/', pcnDamageController.getAllPcnDamages);
