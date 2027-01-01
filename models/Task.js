@@ -289,6 +289,11 @@ const taskSchema = new Schema(
     retargetingCoupon20Id: { type: Schema.Types.ObjectId, ref: "Coupon", default: null }, // Reference to 20% coupon
     retargetingCoupon10Id: { type: Schema.Types.ObjectId, ref: "Coupon", default: null }, // Reference to 10% coupon
     reasonForCancellation: { type: String },
+    /** What the customer pays for the cancelled job, including VAT. */
+    cancellationFee: { type: Number, min: 0 },
+    cancelledAt: { type: Date },
+    /** The unit this job was on before it moved to the cancelled van. */
+    cancelledFromTruckId: { type: Schema.Types.ObjectId, ref: "Truck" },
     applyMinFee: { type: Boolean, default: false }, // Admin option to apply minimum fee
     applySundayFee: { type: Boolean, default: false }, // Admin option to apply Sunday fee
     priority: {

@@ -171,6 +171,10 @@
  *                 type: string
  *                 description: Required when taskStatus is Cancelled or Cancelled_Attended
  *                 example: "Customer requested cancellation"
+ *               cancellationFee:
+ *                 type: number
+ *                 description: Optional fee in pounds including VAT, set on each of the cancelled tasks
+ *                 example: 60
  *     responses:
  *       200:
  *         description: Tasks updated successfully
@@ -269,9 +273,9 @@ router.patch(
   checkRole('Admin'),
   taskCtrl.updateBusinessCustomerMeta
 );
-router.get('/tasks', taskCtrl.getAllTasks);
-router.get('/tasks/export/completed-paid', taskCtrl.exportCompletedPaidCsv);
-router.get('/tasks/export/recent-emails', taskCtrl.exportRecentOrderEmailsCsv);
+router.get('/tasks', isAuth, checkRole('Admin'), taskCtrl.getAllTasks);
+router.get('/tasks/export/completed-paid', isAuth, checkRole('Admin'), taskCtrl.exportCompletedPaidCsv);
+router.get('/tasks/export/recent-emails', isAuth, checkRole('Admin'), taskCtrl.exportRecentOrderEmailsCsv);
 router.get('/tasks/availability', taskCtrl.getAvailability);
 router.get('/tasks/by-date', taskCtrl.getTasksByDateLite);
 router.get('/tasks/stats/top-items', taskCtrl.getTop10ItemsOrdered);
@@ -282,7 +286,7 @@ router.get('/task/order-number/:orderNumber', taskCtrl.getTaskByOrderNumber);
 router.post('/task/change-job-state/:taskId', isAuth, taskCtrl.updateTaskStatus);
 router.post('/task/:taskId/mark-on-hold', isAuth, taskCtrl.markTaskOnHold);
 router.put("/tasks/:taskId/traiter", isAuth, checkRole('Admin'), taskCtrl.traiterTask);
-router.put('/task/:taskId', multer.array('clientObjectPhotos'), isAuth, taskCtrl.updateTask);
+router.put('/task/:taskId', isAuth, checkRole('Admin'), multer.array('clientObjectPhotos'), taskCtrl.updateTask);
 router.put('/tasks/:taskId/moveTruck', isAuth, checkRole('Admin'), taskCtrl.moveTaskToAnotherTruck);
 router.put('/tasks/:taskId/deAssignTruck', isAuth, checkRole('Admin'), taskCtrl.deAssignTaskFromTruck);
 

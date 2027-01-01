@@ -36,6 +36,11 @@ const {
 const { getRealIP } = require('../middlewares/rateLimiter');
 const bookingOffer = require('../services/bookingOffer');
 const { syncCancelledVanAssignment } = require('../services/cancelledVanAssignment');
+const {
+  CANCELLED_STATUSES,
+  parseCancellationFee,
+  prepareStatusChange,
+} = require('../services/cancellationFeeService');
 const { resolveTaskLocation } = require('../services/mapboxGeocodeService');
 const {
   findActiveBlock,
@@ -3456,7 +3461,7 @@ const taskCtrl = {
   //this is used by admin to update task status
   traiterTask: async (req, res) => {
     const { taskId } = req.params;
-    const { taskStatus, reasonForCancellation } = req.body;
+    const { taskStatus, reasonForCancellation, cancellationFee } = req.body;
 
     try {
       if (
@@ -3483,12 +3488,17 @@ const taskCtrl = {
         }
         updates.reasonForCancellation = reason;
       }
+      if (CANCELLED_STATUSES.includes(taskStatus)) {
+        const fee = parseCancellationFee(cancellationFee);
+        if (fee !== undefined) updates.cancellationFee = fee;
+      }
 
       const oldTask = await Task.findById(taskId);
       if (!oldTask) {
         return res.status(404).json({ message: 'Task not found' });
       }
 
+      await prepareStatusChange([taskId], taskStatus);
       const updatedTask = await Task.findByIdAndUpdate(
         taskId,
         { $set: updates },
@@ -3600,8 +3610,8 @@ const taskCtrl = {
         task: updatedTask,
       });
     } catch (error) {
-      res.status(500).json({
-        message: 'Failed to update task status',
+      res.status(error.status || 500).json({
+        message: error.status ? error.message : 'Failed to update task status',
         error: error.message,
       });
     }
@@ -3630,6 +3640,10 @@ const taskCtrl = {
       // sets adminEditingEnabled and must not rewrite createdBy / createdByType.
       delete updates.createdBy;
       delete updates.createdByType;
+      // These decide what a driver earns. Only the cancel actions, for admins, can set them.
+      delete updates.cancellationFee;
+      delete updates.cancelledAt;
+      delete updates.cancelledFromTruckId;
       if (Object.prototype.hasOwnProperty.call(updates, 'adminEditingEnabled')) {
         const roleType = req.user?.roleType;
         const userRoles = Array.isArray(req.user?.role) ? req.user.role : [];
@@ -8174,7 +8188,7 @@ const taskCtrl = {
     }
   },
   updateMultipleTasksStatus: async (req, res) => {
-    const { taskIds, taskStatus, reasonForCancellation } = req.body;
+    const { taskIds, taskStatus, reasonForCancellation, cancellationFee } = req.body;
 
     try {
       // Validate required fields
@@ -8211,7 +8225,12 @@ const taskCtrl = {
       const updateData = { taskStatus };
       if (isCancellation) {
         updateData.reasonForCancellation = reasonForCancellation;
+        // The same fee is set on each of the jobs
+        const fee = parseCancellationFee(cancellationFee);
+        if (fee !== undefined) updateData.cancellationFee = fee;
       }
+
+      await prepareStatusChange(taskIds, taskStatus);
 
       // Update all tasks in bulk
       const updateResult = await Task.updateMany(
@@ -8298,8 +8317,8 @@ const taskCtrl = {
       });
     } catch (error) {
       console.error('Error updating tasks:', error);
-      res.status(500).json({
-        message: 'Failed to update tasks',
+      res.status(error.status || 500).json({
+        message: error.status ? error.message : 'Failed to update tasks',
         error: error.message,
       });
     }

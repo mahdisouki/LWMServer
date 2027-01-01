@@ -185,12 +185,15 @@ async function refreshDailySheets(dateKey) {
   }
 }
 
-async function setTaskTruck(taskId, truckId) {
-  const Task = TaskModel();
-  const update = truckId
-    ? { $set: { truckId } }
-    : { $unset: { truckId: 1 } };
-  await Task.updateOne({ _id: taskId }, update);
+async function parkTask(taskId, truckId, previousTruckId) {
+  const origin = previousTruckId ? { cancelledFromTruckId: previousTruckId } : {};
+  await TaskModel().updateOne({ _id: taskId }, { $set: { truckId, ...origin } });
+}
+
+/** A completed job, such as one with a failed payment, still belongs to the van that did it. */
+async function releaseTask({ _id, taskStatus }) {
+  const origin = taskStatus === 'Completed' ? {} : { cancelledFromTruckId: 1 };
+  await TaskModel().updateOne({ _id }, { $unset: { truckId: 1, ...origin } });
 }
 
 /**
@@ -228,14 +231,14 @@ async function syncCancelledVanAssignment(task) {
 
       const cancelledId = cancelledVanTruckId();
       if (!isCancelledVan(previousTruckId)) {
-        await setTaskTruck(task._id, cancelledId);
+        await parkTask(task._id, cancelledId, previousTruckId);
       }
       task.truckId = cancelledId;
       return;
     }
 
     await removeFromCancelledVan(task._id);
-    await setTaskTruck(task._id, null);
+    await releaseTask(task);
     task.truckId = null;
   } catch (error) {
     console.error('[CancelledVan] Failed to sync order', taskId, error);
@@ -246,6 +249,7 @@ async function syncCancelledVanAssignment(task) {
 
 module.exports = {
   cancelledVanTruckId,
+  isCancelledVan,
   shouldParkOnCancelledVan,
   syncCancelledVanAssignment,
 };
