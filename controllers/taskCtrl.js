@@ -4578,6 +4578,13 @@ const taskCtrl = {
         return res.status(404).json({ message: 'Task not found' });
       }
 
+      // The crew attended and the office cancelled the job: the cancellation wins over start and finish
+      if (task.taskStatus === 'Cancelled_Attended') {
+        return res.status(400).json({
+          message: 'This job was cancelled by the office',
+        });
+      }
+
       const now = new Date();
 
       if (action === 'mark_start') {
@@ -4830,7 +4837,7 @@ const taskCtrl = {
         return res.status(404).json({ message: 'Task not found' });
       }
 
-      if (['Completed', 'Cancelled', 'On_Hold'].includes(task.taskStatus)) {
+      if (['Completed', 'Cancelled', 'Cancelled_Attended', 'On_Hold'].includes(task.taskStatus)) {
         return res.status(400).json({
           message: `Cannot put task on hold while status is ${task.taskStatus}`,
         });
